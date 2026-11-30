@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 import static org.swisspush.redisques.exception.RedisQuesExceptionFactory.newWastefulExceptionFactory;
@@ -45,6 +46,7 @@ import static org.swisspush.redisques.util.RedisquesAPI.buildAddQueueItemOperati
 import static org.swisspush.redisques.util.RedisquesAPI.buildEnqueueOperation;
 
 public class QueueRegistryServiceTest extends AbstractTestCase {
+    private static final long FAKE_CONSUMER_LIVE_TIME_MS = 4_000L;
     private RedisQues redisQues;
     private TestMemoryUsageProvider memoryUsageProvider;
     private final String metricsIdentifier = "foo";
@@ -153,54 +155,22 @@ public class QueueRegistryServiceTest extends AbstractTestCase {
         Async async = context.async();
         flushAll();
         QueueRegistryService queueRegistryService = redisQues.getQueueRegistryService();
-        final String fakeConsumerId = UUID.randomUUID().toString();
         final String queueNameForFakeConsumer = "queue-another-consumer-1-test";
-
-        queueRegistryService.aliveConsumers.add(fakeConsumerId);
-        Promise<Void> fakeConsumerPromise = Promise.promise();
-
-        vertx.eventBus().consumer(fakeConsumerId).handler(event -> fakeConsumerPromise.complete());
-        // register the queue item into fake consumer
-        jedis.set(redisQues.getKeyspaceHelper().getConsumersPrefix() + queueNameForFakeConsumer, fakeConsumerId);
-        waitMillis(500);
-        // this queue should not in real consumer
-        Assert.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
-        jedis.zadd(redisQues.getKeyspaceHelper().getQueuesKey(), 1, queueNameForFakeConsumer);
-        eventBusSend(buildAddQueueItemOperation("queue1-test", "message_1-1"), e1 -> {
-            eventBusSend(buildAddQueueItemOperation("queue1-test", "message_1-2"), e2 -> {
-                eventBusSend(buildAddQueueItemOperation(queueNameForFakeConsumer, "message_2-1"), e3 -> {
-                    eventBusSend(buildAddQueueItemOperation(queueNameForFakeConsumer, "message_2-2"), e4 -> {
-                        queueRegistryService.notifyConsumer(queueNameForFakeConsumer).onComplete(event -> {
-                            if (event.failed()) {
-                                context.fail();
-                            }
-                            fakeConsumerPromise.future().onComplete(event2 -> {
-                                if (event2.failed()) {
-                                    context.fail();
-                                }
-                                waitMillis(500);
-                                // this queue should not in real consumer
-                                Assert.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
-                                // remove the fake consumer from alive list
-                                queueRegistryService.aliveConsumers.remove(fakeConsumerId);
-
-                                // notify once more
-                                queueRegistryService.notifyConsumer(queueNameForFakeConsumer).onComplete(event1 -> {
-                                    if (event1.failed()) {
-                                        context.fail();
-                                    }
-                                    waitMillis(500);
-                                    // this queue should not in real consumer
-                                    Assert.assertTrue(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
-                                    async.complete();
-                                });
+        registerFakeConsumer(context, queueRegistryService, queueNameForFakeConsumer, fakeConsumer ->
+                awaitFakeConsumerAlive(context, async, queueRegistryService, fakeConsumer, () -> {
+                    context.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
+                    jedis.zadd(redisQues.getKeyspaceHelper().getQueuesKey(), 1, queueNameForFakeConsumer);
+                    addTestQueueItems(context, queueNameForFakeConsumer, () -> {
+                        notifyFakeConsumer(context, async, queueRegistryService, fakeConsumer, queueNameForFakeConsumer, () -> {
+                            context.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
+                            simulateFakeConsumerDeath(context, async, queueRegistryService, fakeConsumer, () -> {
+                                context.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
+                                queueRegistryService.notifyConsumer(queueNameForFakeConsumer).onComplete(context.asyncAssertSuccess(recovered ->
+                                        awaitQueueOwnership(context, async, queueRegistryService, queueNameForFakeConsumer, "notifyConsumer")));
                             });
                         });
-
                     });
-                });
-            });
-        });
+                }));
     }
 
     /**
@@ -213,50 +183,21 @@ public class QueueRegistryServiceTest extends AbstractTestCase {
         Async async = context.async();
         flushAll();
         QueueRegistryService queueRegistryService = redisQues.getQueueRegistryService();
-        final String fakeConsumerId = UUID.randomUUID().toString();
         final String queueNameForFakeConsumer = "queue-another-consumer-2-test";
-        queueRegistryService.aliveConsumers.add(fakeConsumerId);
-
-        Promise<Void> fakeConsumerPromise = Promise.promise();
-        vertx.eventBus().consumer(fakeConsumerId).handler(event -> fakeConsumerPromise.complete());
-        // register the queue item into fake consumer
-        jedis.set(redisQues.getKeyspaceHelper().getConsumersPrefix() + queueNameForFakeConsumer, fakeConsumerId);
-        waitMillis(500);
-        // this queue should not in real consumer
-        Assert.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
-        jedis.zadd(redisQues.getKeyspaceHelper().getQueuesKey(), 1, queueNameForFakeConsumer);
-        eventBusSend(buildAddQueueItemOperation("queue1-test", "message_1-1"), e1 -> {
-            eventBusSend(buildAddQueueItemOperation("queue1-test", "message_1-2"), e2 -> {
-                eventBusSend(buildAddQueueItemOperation(queueNameForFakeConsumer, "message_2-1"), e3 -> {
-                    eventBusSend(buildAddQueueItemOperation(queueNameForFakeConsumer, "message_2-2"), e4 -> {
-                        queueRegistryService.notifyConsumer(queueNameForFakeConsumer).onComplete(event -> {
-                            if (event.failed()) {
-                                context.fail();
-                            }
-                            fakeConsumerPromise.future().onComplete(event2 -> {
-                                if (event2.failed()) {
-                                    context.fail();
-                                }
-                                waitMillis(500);
-                                // this queue should not in real consumer
-                                Assert.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
-                                // remove the fake consumer from alive list
-                                queueRegistryService.aliveConsumers.remove(fakeConsumerId);
-                                eventBusSend(buildEnqueueOperation(queueNameForFakeConsumer, "message_2-2"), event1 -> {
-                                    if (event1.failed()) {
-                                        context.fail(event1.cause());
-                                    }
-                                    waitMillis(500);
-                                    // this queue should not in real consumer
-                                    Assert.assertTrue(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
-                                    async.complete();
+        registerFakeConsumer(context, queueRegistryService, queueNameForFakeConsumer, fakeConsumer ->
+                awaitFakeConsumerAlive(context, async, queueRegistryService, fakeConsumer, () -> {
+                    context.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
+                    jedis.zadd(redisQues.getKeyspaceHelper().getQueuesKey(), 1, queueNameForFakeConsumer);
+                    addTestQueueItems(context, queueNameForFakeConsumer, () ->
+                            notifyFakeConsumer(context, async, queueRegistryService, fakeConsumer, queueNameForFakeConsumer, () -> {
+                                context.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
+                                simulateFakeConsumerDeath(context, async, queueRegistryService, fakeConsumer, () -> {
+                                    context.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
+                                    eventBusSend(buildEnqueueOperation(queueNameForFakeConsumer, "message_2-2"), context.asyncAssertSuccess(enqueued ->
+                                            awaitQueueOwnership(context, async, queueRegistryService, queueNameForFakeConsumer, "enqueue action")));
                                 });
-                            });
-                        });
-                    });
-                });
-            });
-        });
+                            }));
+                }));
     }
 
     /**
@@ -269,52 +210,126 @@ public class QueueRegistryServiceTest extends AbstractTestCase {
         Async async = context.async();
         flushAll();
         QueueRegistryService queueRegistryService = redisQues.getQueueRegistryService();
-        final String fakeConsumerId = UUID.randomUUID().toString();
         final String queueNameForFakeConsumer = "queue-another-consumer-3-test";
-        queueRegistryService.aliveConsumers.add(fakeConsumerId);
-
-        Promise<Void> fakeConsumerPromise = Promise.promise();
-        vertx.eventBus().consumer(fakeConsumerId).handler(event -> fakeConsumerPromise.complete());
-        waitMillis(500);
-        // register the queue item into fake consumer
-        jedis.set(redisQues.getKeyspaceHelper().getConsumersPrefix() + queueNameForFakeConsumer, fakeConsumerId);
-
-        // this queue should not in real consumer
-        Assert.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
-        jedis.zadd(redisQues.getKeyspaceHelper().getQueuesKey(), 1, queueNameForFakeConsumer);
-        eventBusSend(buildAddQueueItemOperation("queue1-test", "message_1-1"), e1 -> {
-            eventBusSend(buildAddQueueItemOperation("queue1-test", "message_1-2"), e2 -> {
-                eventBusSend(buildAddQueueItemOperation(queueNameForFakeConsumer, "message_2-1"), e3 -> {
-                    eventBusSend(buildAddQueueItemOperation(queueNameForFakeConsumer, "message_2-2"), e4 -> {
-                        queueRegistryService.notifyConsumer(queueNameForFakeConsumer).onComplete(event -> {
-                            if (event.failed()) {
-                                context.fail();
-                            }
-                            fakeConsumerPromise.future().onComplete(event2 -> {
-                                if (event2.failed()) {
-                                    context.fail();
-                                }
-                                waitMillis(500);
-                                // this queue should not in real consumer
-                                Assert.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
-
-                                // remove the fake consumer from alive list
-                                queueRegistryService.aliveConsumers.remove(fakeConsumerId);
-                                queueRegistryService.checkQueues().onComplete(event1 -> {
-                                    if (event1.failed()) {
-                                        context.fail();
-                                    }
-                                    waitMillis(500);
-                                    // this queue should not in real consumer
-                                    Assert.assertTrue(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
-                                    async.complete();
+        registerFakeConsumer(context, queueRegistryService, queueNameForFakeConsumer, fakeConsumer ->
+                awaitFakeConsumerAlive(context, async, queueRegistryService, fakeConsumer, () -> {
+                    context.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
+                    jedis.zadd(redisQues.getKeyspaceHelper().getQueuesKey(), 1, queueNameForFakeConsumer);
+                    addTestQueueItems(context, queueNameForFakeConsumer, () ->
+                            notifyFakeConsumer(context, async, queueRegistryService, fakeConsumer, queueNameForFakeConsumer, () -> {
+                                context.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
+                                simulateFakeConsumerDeath(context, async, queueRegistryService, fakeConsumer, () -> {
+                                    context.assertFalse(queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueNameForFakeConsumer));
+                                    queueRegistryService.checkQueues().onComplete(context.asyncAssertSuccess(checked ->
+                                            awaitQueueOwnership(context, async, queueRegistryService, queueNameForFakeConsumer, "checkQueues")));
                                 });
-                            });
+                            }));
+                }));
+    }
+
+    private void registerFakeConsumer(TestContext context, QueueRegistryService queueRegistryService, String queueName,
+                                      Handler<FakeConsumer> continuation) {
+        String consumerId = UUID.randomUUID().toString();
+        Promise<Void> notification = Promise.promise();
+        MessageConsumer<Object> consumer = vertx.eventBus().consumer(consumerId);
+        consumer.handler(event -> notification.tryComplete());
+        consumer.completionHandler(context.asyncAssertSuccess(registered -> {
+            jedis.set(redisQues.getKeyspaceHelper().getConsumersPrefix() + queueName, consumerId);
+            queueRegistryService.updateConsumerIdAndRemoveExpired(consumerId, FAKE_CONSUMER_LIVE_TIME_MS)
+                    .onComplete(context.asyncAssertSuccess(updated -> {
+                        FakeConsumer fakeConsumer = new FakeConsumer(consumerId, consumer, notification);
+                        queueRegistryService.aliveConsumers.add(consumerId);
+                        fakeConsumer.heartbeatTimerId = vertx.setPeriodic(500, timer -> {
+                            if (fakeConsumer.heartbeatUpdate == null || fakeConsumer.heartbeatUpdate.isComplete()) {
+                                fakeConsumer.heartbeatUpdate = queueRegistryService.updateConsumerIdAndRemoveExpired(
+                                        consumerId, FAKE_CONSUMER_LIVE_TIME_MS);
+                            }
                         });
-                    });
-                });
-            });
+                        continuation.handle(fakeConsumer);
+                    }));
+        }));
+    }
+
+    private void notifyFakeConsumer(TestContext context, Async async, QueueRegistryService queueRegistryService,
+                                    FakeConsumer fakeConsumer, String queueName, Runnable continuation) {
+        queueRegistryService.notifyConsumer(queueName).onComplete(context.asyncAssertSuccess(notified ->
+                awaitCondition(context, async, "fake consumer notification", 5_000,
+                        fakeConsumer.notification.future()::isComplete, continuation)));
+    }
+
+    private void awaitFakeConsumerAlive(TestContext context, Async async, QueueRegistryService queueRegistryService,
+                                        FakeConsumer fakeConsumer, Runnable continuation) {
+        long startedAt = System.currentTimeMillis();
+        awaitCondition(context, async, "fake consumer to survive a heartbeat refresh", 5_000,
+                () -> System.currentTimeMillis() - startedAt >= 2_200 && queueRegistryService.aliveConsumers.contains(fakeConsumer.id),
+                continuation);
+    }
+
+    private void simulateFakeConsumerDeath(TestContext context, Async async, QueueRegistryService queueRegistryService,
+                                           FakeConsumer fakeConsumer, Runnable continuation) {
+        vertx.cancelTimer(fakeConsumer.heartbeatTimerId);
+        if (fakeConsumer.heartbeatUpdate != null && !fakeConsumer.heartbeatUpdate.isComplete()) {
+            fakeConsumer.heartbeatUpdate.onComplete(context.asyncAssertSuccess(updated ->
+                    unregisterFakeConsumer(context, async, queueRegistryService, fakeConsumer, continuation)));
+        } else {
+            unregisterFakeConsumer(context, async, queueRegistryService, fakeConsumer, continuation);
+        }
+    }
+
+    private void unregisterFakeConsumer(TestContext context, Async async, QueueRegistryService queueRegistryService,
+                                        FakeConsumer fakeConsumer, Runnable continuation) {
+        fakeConsumer.consumer.unregister(context.asyncAssertSuccess(unregistered -> {
+            jedis.zrem(redisQues.getKeyspaceHelper().getAliveConsumersKey(), fakeConsumer.id);
+            queueRegistryService.getAllValidConsumerIds(FAKE_CONSUMER_LIVE_TIME_MS)
+                    .onComplete(context.asyncAssertSuccess(validConsumers -> {
+                        context.assertFalse(validConsumers.contains(fakeConsumer.id), "dead fake consumer remains valid in Redis");
+                        awaitCondition(context, async, "refreshed liveness cache to drop dead fake consumer", 5_000,
+                                () -> !queueRegistryService.aliveConsumers.contains(fakeConsumer.id), continuation);
+                    }));
+        }));
+    }
+
+    private void addTestQueueItems(TestContext context, String queueName, Runnable continuation) {
+        eventBusSend(buildAddQueueItemOperation("queue1-test", "message_1-1"), context.asyncAssertSuccess(first ->
+                eventBusSend(buildAddQueueItemOperation("queue1-test", "message_1-2"), context.asyncAssertSuccess(second ->
+                        eventBusSend(buildAddQueueItemOperation(queueName, "message_2-1"), context.asyncAssertSuccess(third ->
+                                eventBusSend(buildAddQueueItemOperation(queueName, "message_2-2"), context.asyncAssertSuccess(fourth -> continuation.run()))))))));
+    }
+
+    private void awaitQueueOwnership(TestContext context, Async async, QueueRegistryService queueRegistryService,
+                                     String queueName, String trigger) {
+        awaitCondition(context, async, "queue " + queueName + " to be acquired after " + trigger, 5_000,
+                () -> queueRegistryService.getQueueConsumerRunner().getMyQueues().containsKey(queueName), async::complete);
+    }
+
+    private void awaitCondition(TestContext context, Async async, String description, long timeoutMillis,
+                                BooleanSupplier condition, Runnable continuation) {
+        long startedAt = System.currentTimeMillis();
+        final long[] timerId = new long[1];
+        timerId[0] = vertx.setPeriodic(25, timer -> {
+            if (condition.getAsBoolean()) {
+                vertx.cancelTimer(timerId[0]);
+                continuation.run();
+            } else if (System.currentTimeMillis() - startedAt >= timeoutMillis) {
+                vertx.cancelTimer(timerId[0]);
+                context.fail("Timed out waiting for " + description + " after " + timeoutMillis + " ms");
+                async.complete();
+            }
         });
+    }
+
+    private static class FakeConsumer {
+        private final String id;
+        private final MessageConsumer<Object> consumer;
+        private final Promise<Void> notification;
+        private long heartbeatTimerId;
+        private io.vertx.core.Future<Void> heartbeatUpdate;
+
+        private FakeConsumer(String id, MessageConsumer<Object> consumer, Promise<Void> notification) {
+            this.id = id;
+            this.consumer = consumer;
+            this.notification = notification;
+        }
     }
 
     @Test
