@@ -389,11 +389,12 @@ public class QueueConsumerRunnerFailureTest {
             invocation.<Handler<Void>>getArgument(0).handle(null);
             return null;
         }).when(vertx).runOnContext(any());
-        List<Handler<AsyncResult<Message<JsonObject>>>> processorReplyHandlers = new ArrayList<>();
+        List<Promise<Message<JsonObject>>> processorReplyHandlers = new ArrayList<>();
         doAnswer(invocation -> {
-            processorReplyHandlers.add(invocation.getArgument(3));
-            return eventBus;
-        }).when(eventBus).request(eq("processor"), any(), any(DeliveryOptions.class), any());
+            Promise<Message<JsonObject>> reply = Promise.promise();
+            processorReplyHandlers.add(reply);
+            return reply.future();
+        }).when(eventBus).request(eq("processor"), any(), any(DeliveryOptions.class));
 
         Future<Void> oldConsume = runner.consume(QUEUE);
         assertEquals(1, processorReplyHandlers.size());
@@ -405,7 +406,7 @@ public class QueueConsumerRunnerFailureTest {
         verify(redisService, times(2)).lindex(QUEUE_KEY, "0");
 
         // The old processing fails while the replacement read is still pending; its retry must not touch the replacement.
-        processorReplyHandlers.get(0).handle(Future.failedFuture("processor failed"));
+        processorReplyHandlers.get(0).fail("processor failed");
         assertCompletedSuccessfully(oldConsume);
         QueueProcessingState replacement = state();
         assertNotNull(retryHandler);

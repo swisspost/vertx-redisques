@@ -119,7 +119,7 @@ public abstract class AbstractTestCase {
     }
 
     protected void eventBusSend(JsonObject operation, Handler<AsyncResult<Message<JsonObject>>> handler){
-        vertx.eventBus().request(getRedisquesAddress(), operation, handler);
+        vertx.eventBus().<JsonObject>request(getRedisquesAddress(), operation).onComplete(handler);
     }
 
     protected void assertQueueItemsCount(TestContext context, String queue, int count){

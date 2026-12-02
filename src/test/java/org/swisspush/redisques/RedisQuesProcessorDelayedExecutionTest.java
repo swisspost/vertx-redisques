@@ -52,7 +52,7 @@ public class RedisQuesProcessorDelayedExecutionTest extends AbstractTestCase {
 
     @After
     public void tearDown(TestContext context) {
-        vertx.close(context.asyncAssertSuccess());
+        vertx.close().onComplete(context.asyncAssertSuccess());
     }
 
     protected void deployRedisques(TestContext context) {
@@ -68,7 +68,7 @@ public class RedisQuesProcessorDelayedExecutionTest extends AbstractTestCase {
 
         RedisQues redisQues = new RedisQues();
         redisQues.disableMigrationTool();
-        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             log.info("vert.x Deploy - {} was successful.", redisQues.getClass().getSimpleName());
             jedis = new Jedis("localhost", 6379, 5000);

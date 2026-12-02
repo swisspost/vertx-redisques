@@ -38,7 +38,7 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
 
     @After
     public void tearDown(TestContext context) {
-        vertx.close(context.asyncAssertSuccess());
+        vertx.close().onComplete(context.asyncAssertSuccess());
     }
 
     protected static void deployRedisques(TestContext context, int refreshPeriod) {
@@ -52,7 +52,7 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
 
         RedisQues redisQues = new RedisQues();
         redisQues.disableMigrationTool();
-        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             keyspaceHelper =  redisQues.getKeyspaceHelper();
             log.info("vert.x Deploy - {} was successful.", redisQues.getClass().getSimpleName());
@@ -94,7 +94,7 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
             context.assertEquals("hello", queueValueInRedis);
 
             // undeploy redisques to simulate a server restart
-            vertx.undeploy(deploymentId, res -> {
+            vertx.undeploy(deploymentId).onComplete(res -> {
                 if (! res.succeeded()) {
                     throw new IllegalStateException("couldn't redeploy redisques", res.cause());
                 }

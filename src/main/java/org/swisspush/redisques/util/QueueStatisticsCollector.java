@@ -810,17 +810,15 @@ public class QueueStatisticsCollector {
      */
     Future<Void> step3(RequestCtx ctx) {
         assert ctx.statistics != null;
-        return vertx.executeBlocking(executeBlockingPromise -> redisService.hvals(STATSKEY).onComplete(statisticsSet -> {
+        return vertx.<Future<Void>>executeBlocking(() -> redisService.hvals(STATSKEY).transform(statisticsSet -> {
             if (statisticsSet == null || statisticsSet.failed()) {
-                executeBlockingPromise.fail(new RuntimeException("statistics queue evaluation failed",
+                return Future.<Void>failedFuture(new RuntimeException("statistics queue evaluation failed",
                         statisticsSet == null ? null : statisticsSet.cause()));
-                return;
             }
             ctx.redisFailStats = statisticsSet.result();
             assert ctx.redisFailStats != null;
-            executeBlockingPromise.complete();
-        }), false);
-
+            return Future.<Void>succeededFuture();
+        }), false).compose(f -> f);
     }
 
     /**
@@ -829,7 +827,7 @@ public class QueueStatisticsCollector {
      */
     Future<JsonObject> step4(RequestCtx ctx) {
         assert ctx.redisFailStats != null;
-        return vertx.executeBlocking(executeBlockingPromise -> {
+        return vertx.executeBlocking(() -> {
             for (Response response : ctx.redisFailStats) {
                 JsonObject jObj = new JsonObject(response.toString());
                 String queueName = jObj.getString(QUEUENAME);
@@ -850,8 +848,8 @@ public class QueueStatisticsCollector {
                     result.add(stats.getAsJsonObject());
                 }
             }
-            executeBlockingPromise.complete(new JsonObject().put(STATUS, OK)
-                    .put(RedisquesAPI.QUEUES, result));
+            return new JsonObject().put(STATUS, OK)
+                    .put(RedisquesAPI.QUEUES, result);
         }, false);
     }
 

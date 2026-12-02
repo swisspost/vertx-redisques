@@ -38,7 +38,7 @@ public class EnqueueThrottleTest {
 
     @After
     public void tearDown(TestContext context) {
-        vertx.close(context.asyncAssertSuccess());
+        vertx.close().onComplete(context.asyncAssertSuccess());
     }
 
     @Before
@@ -60,9 +60,9 @@ public class EnqueueThrottleTest {
 
         vertx.eventBus().consumer(PROCESSOR_ADDRESS, this::processor);
 
-        vertx.deployVerticle(new RedisQues(), new DeploymentOptions().setConfig(redisquesConfig.asJsonObject()), done -> {
+        vertx.deployVerticle(new RedisQues(), new DeploymentOptions().setConfig(redisquesConfig.asJsonObject())).onComplete(done -> {
             JsonObject delete = RedisquesAPI.buildDeleteAllQueueItemsOperation(QUEUE_NAME);
-            vertx.eventBus().request(REDISQUES_ADDRESS, delete, deleteDone -> async.complete());
+            vertx.eventBus().request(REDISQUES_ADDRESS, delete).onComplete(deleteDone -> async.complete());
         });
     }
 
@@ -104,7 +104,7 @@ public class EnqueueThrottleTest {
         System.out.println("enqueue " + message);
         JsonObject enque = RedisquesAPI.buildEnqueueOperation(QUEUE_NAME, message);
         long t0 = System.nanoTime();
-        RULE.vertx().eventBus().request(REDISQUES_ADDRESS, enque, result -> {
+        RULE.vertx().eventBus().request(REDISQUES_ADDRESS, enque).onComplete(result -> {
             long enqueuDurationMillis = (System.nanoTime() - t0) / 1_000_000;
             long expectedDurationMillis = Math.min(num * 500, 1700); // see QueueConfiguration above
             if (Math.abs(enqueuDurationMillis - expectedDurationMillis) > 100) {

@@ -734,7 +734,7 @@ public class RedisService {
     private Future<Void> scanSingleNode(RedisNode node,
                                         String pattern, Map<String, String> collector) {
         Promise<Void> promise = Promise.promise();
-        Redis.createClient(vertx, createDirectConnectionRedisOpt(node)).connect(ar -> {
+        Redis.createClient(vertx, createDirectConnectionRedisOpt(node)).connect().onComplete(ar -> {
             if (ar.failed()) {
                 promise.fail(ar.cause());
                 return;
@@ -764,8 +764,8 @@ public class RedisService {
         conn.send(Request.cmd(Command.SCAN)
                         .arg(cursor)
                         .arg("MATCH").arg(pattern)
-                        .arg("COUNT").arg(MAX_COMMANDS_IN_BATCH),
-                ar -> {
+                        .arg("COUNT").arg(MAX_COMMANDS_IN_BATCH))
+                .onComplete(ar -> {
                     if (ar.failed()) {
                         promise.fail(ar.cause());
                         return;

@@ -8,8 +8,8 @@ import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.eventbus.Message;
 import io.vertx.core.eventbus.MessageConsumer;
-import io.vertx.core.impl.ContextInternal;
-import io.vertx.core.impl.VertxInternal;
+import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.json.JsonObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -138,7 +138,7 @@ public class QueueConfigurationProvider implements AutoCloseable {
                 MessageConsumer<JsonObject> consumer = vertx.eventBus().<JsonObject>consumer(QUEUE_CONFIG_EVENTBUS_SYNC_KEY,
                         QueueConfigurationProvider.this::handleQueueConfigurationSync);
                 this.nodeLocalConfigSyncConsumer = consumer;
-                consumer.completionHandler(registration -> {
+                consumer.completion().onComplete(registration -> {
                     if (registration.succeeded()) {
                         this.queueConfigCleanupTimerId = vertx.setPeriodic(Math.max(MIN_QUEUE_CONFIG_CLEANUP_INTERVAL, cleanupInterval),
                                 event -> queueConfigurationCleanUp());
