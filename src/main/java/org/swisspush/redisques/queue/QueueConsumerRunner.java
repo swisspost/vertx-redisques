@@ -13,8 +13,6 @@ import io.vertx.core.eventbus.Message;
 import io.vertx.core.eventbus.MessageConsumer;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
-import io.vertx.redis.client.Command;
-import io.vertx.redis.client.Request;
 import io.vertx.redis.client.Response;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,6 +25,7 @@ import org.swisspush.redisques.util.QueueStatisticsCollector;
 import org.swisspush.redisques.util.RedisQuesTimer;
 import org.swisspush.redisques.util.RedisquesAPI;
 import org.swisspush.redisques.util.RedisquesConfigurationProvider;
+import org.swisspush.redisques.util.ShutdownDeadline;
 
 import java.util.AbstractMap;
 import java.util.ArrayList;
@@ -39,6 +38,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -73,6 +74,11 @@ public class QueueConsumerRunner {
     private Promise<Void> drainPromise;
     private Throwable drainFailure;
     private final Set<String> uncertainDequeues = ConcurrentHashMap.newKeySet();
+    private final Set<String> submittedDequeues = ConcurrentHashMap.newKeySet();
+    private final Set<Long> retryTimerIds = ConcurrentHashMap.newKeySet();
+    private volatile ShutdownDeadline shutdownDeadline;
+    private volatile boolean deadlineExpired;
+    private volatile BooleanSupplier renewalAdmission = () -> true;
     private final Set<String> blockedQueues = new HashSet<>();
     private final Map<String, Integer> activeConsumesByQueue = new HashMap<>();
     private final Map<String, Promise<Void>> blockedQueueDrains = new HashMap<>();
@@ -142,6 +148,10 @@ public class QueueConsumerRunner {
         return myQueues;
     }
 
+    void setRenewalAdmission(BooleanSupplier renewalAdmission) {
+        this.renewalAdmission = Objects.requireNonNull(renewalAdmission);
+    }
+
     @VisibleForTesting
     void setRedisService(RedisService redisService) {
         this.redisService = redisService;
@@ -156,14 +166,14 @@ public class QueueConsumerRunner {
 
     public Future<Void> unregisterConsumers() {
         List<Future<?>> unregisterFutures = new ArrayList<>();
-        if (trimRequestConsumer != null && trimRequestConsumer.isRegistered()) {
-            unregisterFutures.add(trimRequestConsumer.unregister());
+        if (trimRequestConsumer != null) {
+            unregisterFutures.add(consumerManager.unregister(trimRequestConsumer));
         }
-        if (runningQueueStateConsumer != null && runningQueueStateConsumer.isRegistered()) {
-            unregisterFutures.add(runningQueueStateConsumer.unregister());
+        if (runningQueueStateConsumer != null) {
+            unregisterFutures.add(consumerManager.unregister(runningQueueStateConsumer));
         }
-        if (metricsCollectorConsumer != null && metricsCollectorConsumer.isRegistered()) {
-            unregisterFutures.add(metricsCollectorConsumer.unregister());
+        if (metricsCollectorConsumer != null) {
+            unregisterFutures.add(consumerManager.unregister(metricsCollectorConsumer));
         }
         if (unregisterFutures.isEmpty()) {
             return Future.succeededFuture();
@@ -266,6 +276,10 @@ public class QueueConsumerRunner {
 
     /** Stop accepting dispatch requests and complete when accepted consume operations settle. */
     public Future<Void> stopAcceptingAndDrain() {
+        return stopAcceptingAndDrain(null);
+    }
+
+    public Future<Void> stopAcceptingAndDrain(ShutdownDeadline deadline) {
         Promise<Void> toComplete = null;
         Throwable failure = null;
         synchronized (lifecycleLock) {
@@ -273,14 +287,54 @@ public class QueueConsumerRunner {
                 return drainPromise.future();
             }
             stopping = true;
+            shutdownDeadline = deadline;
             drainPromise = Promise.promise();
             if (activeConsumes == 0) {
                 toComplete = drainPromise;
                 failure = getDrainFailure();
             }
         }
+        cancelRetryTimers();
+        if (deadline != null) {
+            deadline.onExpire(this::expireStop);
+        }
         completeDrain(toComplete, failure);
         return drainPromise.future();
+    }
+
+    public void expireStop(ShutdownDeadline.ShutdownTimeoutException failure) {
+        Promise<Void> promise;
+        synchronized (lifecycleLock) {
+            stopping = true;
+            deadlineExpired = true;
+            if (drainFailure == null) {
+                drainFailure = failure;
+            }
+            uncertainDequeues.addAll(submittedDequeues);
+            promise = drainPromise;
+        }
+        cancelRetryTimers();
+        completeDrain(promise, failure);
+    }
+
+    public Set<String> getUnresolvedQueueNames() {
+        synchronized (lifecycleLock) {
+            Set<String> unresolved = new HashSet<>(activeConsumesByQueue.keySet());
+            unresolved.addAll(uncertainDequeues);
+            return unresolved;
+        }
+    }
+
+    private boolean isDeadlineExpired() {
+        ShutdownDeadline deadline = shutdownDeadline;
+        return deadlineExpired || (deadline != null && deadline.isExpired());
+    }
+
+    private void cancelRetryTimers() {
+        for (Long timerId : new ArrayList<>(retryTimerIds)) {
+            vertx.cancelTimer(timerId);
+        }
+        retryTimerIds.clear();
     }
 
     private boolean beginConsume(String queueName) {
@@ -449,14 +503,27 @@ public class QueueConsumerRunner {
             if (processResult.getKey()) {
                 // Remove the processed message from the queue
                 log.trace("RedisQues read queue lmpop: {}", queueKey);
-                redisService.lpop(List.of(queueKey, String.valueOf(messageSize))).onComplete(jsonAnswer -> {
+                AtomicBoolean lpopSubmitted = new AtomicBoolean();
+                redisService.lpop(List.of(queueKey, String.valueOf(messageSize)), () -> {
+                    if (isDeadlineExpired()) {
+                        return false;
+                    }
+                    lpopSubmitted.set(true);
+                    submittedDequeues.add(queueName);
+                    return true;
+                }).onComplete(jsonAnswer -> {
+                    submittedDequeues.remove(queueName);
                     if (jsonAnswer.failed()) {
                         log.error("Failed to pop from queue '{}'", queueName, jsonAnswer.cause());
-                        uncertainDequeues.add(queueName);
+                        if (lpopSubmitted.get()) {
+                            uncertainDequeues.add(queueName);
+                        }
                         promise.fail(jsonAnswer.cause());
                         return;
                     }
-                    uncertainDequeues.remove(queueName);
+                    if (!deadlineExpired) {
+                        uncertainDequeues.remove(queueName);
+                    }
 
                     metrics.dequeueCounterIncrement();
                     log.debug("RedisQues Message removed, queue {} is ready again", queueName);
@@ -760,8 +827,12 @@ public class QueueConsumerRunner {
     private void rescheduleSendMessageAfterFailure(final String queueName, final QueueProcessingState failedState,
                                                    int retryInSeconds, final String reason) {
         log.trace("RedsQues reschedule after failure for queue: {}", queueName);
-
-        vertx.setTimer(retryInSeconds * 1000L, timerId -> {
+        synchronized (lifecycleLock) {
+            if (stopping || blockedQueues.contains(queueName)) {
+                return;
+            }
+            long timerId = vertx.setTimer(retryInSeconds * 1000L, firedTimerId -> {
+                retryTimerIds.remove(firedTimerId);
             if (shouldStopDispatching(queueName)) {
                 resetQueueStateToReadyIfCurrent(queueName, failedState);
                 return;
@@ -788,7 +859,9 @@ public class QueueConsumerRunner {
                     log.debug("RedisQues not resetting queue '{}' to READY, local state has changed during retry", queueName);
                 }
             });
-        });
+            });
+            retryTimerIds.add(timerId);
+        }
     }
 
     private boolean isCurrentConsumingState(String queueName, QueueProcessingState consumingState) {
@@ -797,6 +870,9 @@ public class QueueConsumerRunner {
     }
 
     private boolean resetQueueStateToReadyIfCurrent(String queueName, QueueProcessingState expectedState) {
+        if (isDeadlineExpired()) {
+            return false;
+        }
         boolean[] reset = {false};
         myQueues.computeIfPresent(queueName, (s, queueProcessingState) -> {
             if (queueProcessingState != expectedState) {
@@ -813,6 +889,9 @@ public class QueueConsumerRunner {
     }
 
     private void setMyQueuesStateIfCurrent(String queueName, QueueProcessingState expectedState, QueueState state) {
+        if (isDeadlineExpired()) {
+            return;
+        }
         myQueues.computeIfPresent(queueName, (s, queueProcessingState) -> {
             if (queueProcessingState != expectedState) {
                 return queueProcessingState;
@@ -888,33 +967,17 @@ public class QueueConsumerRunner {
 
     private Future<String> refreshRegistrationAndGet(String queueName) {
         log.debug("RedisQues Refreshing registration of queue consumer {}, expire in {} s", queueName, consumerLockTime);
-        Promise<String> promise = Promise.promise();
         final String consumerKey = keyspaceHelper.getConsumersPrefix() + queueName;
-
-        List<Request> batch = new ArrayList<>(2);
-        batch.add(Request.cmd(Command.EXPIRE).arg(consumerKey).arg(String.valueOf(consumerLockTime)));
-        batch.add(Request.cmd(Command.GET).arg(consumerKey));
-        redisService.batch(batch).onComplete(res -> {
-            // we have 2 commands in a batch, expected response
-            if (res.failed()) {
-                log.warn("refreshRegistrationAndGet failed with queue: {}", queueName, res.cause());
-                promise.fail(res.cause().getMessage());
-            } else if (res.result() == null || res.result().size() != 2) {
-                log.warn("refreshRegistrationAndGet failed with queue: {}, unexpected batch response: {}", queueName, res.result());
-                promise.fail("unexpected batch response for queue: " + queueName);
-            } else {
-                List<Response> responses = res.result();
-                updateLastRefreshRegistrationTimeStamp(queueName);
-                if (responses.get(1) != null) {
-                    // get the value from GET command
-                    promise.complete(responses.get(1).toString());
-                } else {
-                    log.warn("refreshRegistrationAndGet failed with queue: {}, queue does not exist in register", queueName);
-                    promise.fail("queue does not exist: " + queueName);
-                }
-            }
-        });
-        return promise.future();
+        return redisService.refreshOwnershipAndGet(consumerKey, keyspaceHelper.getVerticleUid(),
+                        1000L * consumerLockTime,
+                        () -> renewalAdmission.getAsBoolean() && !isDeadlineExpired())
+                .map(response -> {
+                    if (response != null) {
+                        updateLastRefreshRegistrationTimeStamp(queueName);
+                        return response.toString();
+                    }
+                    return null;
+                });
     }
 
     private Future<Void> notifyConsumer(String queueName) {

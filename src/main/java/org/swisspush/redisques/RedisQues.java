@@ -4,6 +4,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.vertx.core.AbstractVerticle;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
@@ -40,7 +41,7 @@ public class RedisQues extends AbstractVerticle {
     private RedisService redisService;
     private KeyspaceHelper keyspaceHelper;
     private RedisquesConfigurationProvider configurationProvider;
-    private boolean configurationProviderAcquired;
+    private volatile boolean configurationProviderAcquired;
     private MessageConsumerManager consumerManager;
 
     private DequeueStatisticCollector dequeueStatisticCollector;
@@ -55,8 +56,9 @@ public class RedisQues extends AbstractVerticle {
     private QueueStatsService queueStatsService;
     private QueueConfigurationProvider queueConfigurationProvider;
     private MessageConsumer<JsonObject> operationsMessageConsumer;
-    private Future<Void> stopFuture;
-    private Promise<Void> nativeStopPromise;
+    private Future<Void> shutdownFuture;
+    private volatile Future<Void> configurationReleaseFuture;
+    private volatile Future<Void> consumerReleaseFuture;
 
     private final RedisQuesExceptionFactory exceptionFactory;
     private PeriodicSkipScheduler periodicSkipScheduler;
@@ -254,7 +256,16 @@ public class RedisQues extends AbstractVerticle {
                     queueRegistryService.resetConsumers();
                     return;
                 case stop:
-                    queueRegistryService.gracefulStop(aVoid -> {/*no-op*/});
+                    shutdownForRequest(body)
+                            .onComplete(result -> {
+                                JsonObject reply = new JsonObject().put(STATUS, result.succeeded() ? OK : ERROR);
+                                if (result.failed()) {
+                                    reply.put(MESSAGE, Strings.nullToEmpty(result.cause().getMessage()));
+                                }
+                                if (event.replyAddress() != null) {
+                                    event.reply(reply);
+                                }
+                            });
                     return;
             }
 
@@ -318,51 +329,172 @@ public class RedisQues extends AbstractVerticle {
         migrationToolDisabled = true;
     }
 
+    public Future<Void> shutdown() {
+        synchronized (this) {
+            if (shutdownFuture != null) {
+                return shutdownFuture;
+            }
+        }
+        return shutdown(getShutdownTimeoutMs());
+    }
+
+    public Future<Void> shutdown(long timeoutMs) {
+        if (!ShutdownDeadline.isSupportedTimeout(timeoutMs)) {
+            return Future.failedFuture("shutdown timeout is outside the supported range 1.."
+                    + ShutdownDeadline.MAX_TIMEOUT_MILLIS + "ms");
+        }
+        Promise<Void> result;
+        ShutdownDeadline deadline;
+        Context shutdownContext;
+        synchronized (this) {
+            if (shutdownFuture != null) {
+                return shutdownFuture;
+            }
+            if (vertx == null || context == null) {
+                return Future.failedFuture("RedisQues has not been started");
+            }
+            long firstCallNanos = System.nanoTime();
+            deadline = new ShutdownDeadline(vertx, timeoutMs, firstCallNanos, false);
+            shutdownContext = context;
+            result = Promise.promise();
+            shutdownFuture = result.future();
+        }
+        deadline.onExpire(this::expireShutdown);
+        deadline.expiredFuture().onFailure(result::tryFail);
+        shutdownContext.runOnContext(ignored -> {
+            deadline.startTimer();
+            beginShutdown(deadline, result);
+        });
+        return shutdownFuture;
+    }
+
     @Override
     public void stop(Promise<Void> stopPromise) {
-        Future<Void> sharedStop;
-        boolean startStop = false;
-        synchronized (this) {
-            if (nativeStopPromise == null) {
-                nativeStopPromise = Promise.promise();
-                this.stopFuture = nativeStopPromise.future();
-                startStop = true;
-            }
-            sharedStop = stopFuture;
-        }
-        sharedStop.onComplete(stopPromise);
-        if (!startStop) {
-            return;
-        }
+        shutdown().onComplete(stopPromise);
+    }
 
+    private long getShutdownTimeoutMs() {
+        return configurationProvider == null
+                ? 240_000L
+                : configurationProvider.configuration().getShutdownTimeoutMs();
+    }
+
+    private Future<Void> shutdownForRequest(JsonObject body) {
+        if (!body.containsKey(PAYLOAD)) {
+            return shutdown();
+        }
+        Object rawPayload = body.getValue(PAYLOAD);
+        if (!(rawPayload instanceof JsonObject)) {
+            return Future.failedFuture("stop payload must be an object");
+        }
+        JsonObject payload = (JsonObject) rawPayload;
+        if (!payload.containsKey(SHUTDOWN_TIMEOUT_MS)) {
+            return shutdown();
+        }
+        Object rawTimeout = payload.getValue(SHUTDOWN_TIMEOUT_MS);
+        if (!(rawTimeout instanceof Integer || rawTimeout instanceof Long
+                || rawTimeout instanceof Short || rawTimeout instanceof Byte)) {
+            return Future.failedFuture("shutdown timeout must be an integer number of milliseconds");
+        }
+        return shutdown(((Number) rawTimeout).longValue());
+    }
+
+    private void beginShutdown(ShutdownDeadline deadline, Promise<Void> result) {
+        deadline.addDiagnosticSupplier(this::consumerCleanupDiagnostic);
+        deadline.addDiagnosticSupplier(this::configurationCleanupDiagnostic);
+        stopRedisMonitor();
+        deadline.setPhase("queue drain");
+        Future<Void> registryStop = queueRegistryService == null
+                ? Future.succeededFuture()
+                : queueRegistryService.stop(deadline);
+        deadline.within(registryStop, "queue drain and ownership release").onComplete(registryResult -> {
+            if (deadline.isExpired()) {
+                return;
+            }
+            deadline.setPhase("consumer unregister and configuration release");
+            Future<Void> consumerStop = unregisterConsumersOnce();
+            Future<Void> configurationStop = releaseConfigurationOnce();
+            deadline.within(Future.join(consumerStop, configurationStop), "consumer unregister and configuration release")
+                    .onComplete(cleanupResult -> {
+                        if (deadline.isExpired()) {
+                            return;
+                        }
+                        Throwable failure = registryResult.failed() ? registryResult.cause()
+                                : cleanupResult.failed() ? cleanupResult.cause() : null;
+                        if (deadline.complete() && failure == null) {
+                            result.tryComplete();
+                        } else if (!deadline.isExpired()) {
+                            deadline.complete();
+                            result.tryFail(failure == null ? new IllegalStateException("Shutdown deadline expired") : failure);
+                        }
+                    });
+        });
+    }
+
+    private void expireShutdown(ShutdownDeadline.ShutdownTimeoutException failure) {
+        log.error("RedisQues shutdown timed out", failure);
+        if (queueRegistryService != null) {
+            try {
+                queueRegistryService.expireStop(failure);
+            } catch (RuntimeException cleanupFailure) {
+                log.warn("Failed to initiate queue registry cleanup after shutdown timeout", cleanupFailure);
+            }
+        }
+        try {
+            stopRedisMonitor();
+        } catch (RuntimeException cleanupFailure) {
+            log.warn("Failed to stop Redis monitor after shutdown timeout", cleanupFailure);
+        }
+        try {
+            unregisterConsumersOnce();
+        } catch (RuntimeException cleanupFailure) {
+            log.warn("Failed to initiate event-bus cleanup after shutdown timeout", cleanupFailure);
+        }
+        try {
+            releaseConfigurationOnce();
+        } catch (RuntimeException cleanupFailure) {
+            log.warn("Failed to initiate configuration cleanup after shutdown timeout", cleanupFailure);
+        }
+    }
+
+    private void stopRedisMonitor() {
         if (redisMonitor != null) {
             redisMonitor.stop();
             redisMonitor = null;
         }
+    }
 
-        Future<Void> registryStop = queueRegistryService == null
+    private synchronized Future<Void> releaseConfigurationOnce() {
+        if (configurationReleaseFuture != null) {
+            return configurationReleaseFuture;
+        }
+        if (!configurationProviderAcquired) {
+            configurationReleaseFuture = Future.succeededFuture();
+            return configurationReleaseFuture;
+        }
+        configurationProviderAcquired = false;
+        configurationReleaseFuture = ((DefaultRedisquesConfigurationProvider) configurationProvider).release();
+        return configurationReleaseFuture;
+    }
+
+    private synchronized Future<Void> unregisterConsumersOnce() {
+        if (consumerReleaseFuture != null) {
+            return consumerReleaseFuture;
+        }
+        consumerReleaseFuture = consumerManager == null
                 ? Future.succeededFuture()
-                : queueRegistryService.stop();
-        registryStop.onComplete(registryResult -> {
-            Future<Void> consumerStop = consumerManager == null || consumerManager.isClosed()
-                    ? Future.succeededFuture()
-                    : consumerManager.unregisterAll();
-            Future<Void> configurationStop = Future.succeededFuture();
-            if (configurationProviderAcquired) {
-                configurationProviderAcquired = false;
-                configurationStop = ((DefaultRedisquesConfigurationProvider) configurationProvider).release();
-            }
+                : consumerManager.unregisterAll();
+        return consumerReleaseFuture;
+    }
 
-            Future.join(consumerStop, configurationStop).onComplete(cleanupResult -> {
-                if (registryResult.failed()) {
-                    nativeStopPromise.tryFail(registryResult.cause());
-                } else if (cleanupResult.failed()) {
-                    nativeStopPromise.tryFail(cleanupResult.cause());
-                } else {
-                    nativeStopPromise.tryComplete();
-                }
-            });
-        });
+    private String consumerCleanupDiagnostic() {
+        Future<Void> cleanup = consumerReleaseFuture;
+        return cleanup != null && !cleanup.isComplete() ? "consumer unregister future pending" : null;
+    }
+
+    private String configurationCleanupDiagnostic() {
+        Future<Void> cleanup = configurationReleaseFuture;
+        return cleanup != null && !cleanup.isComplete() ? "configuration release future pending" : null;
     }
 
     public QueueStatisticsCollector getQueueStatisticsCollector() {

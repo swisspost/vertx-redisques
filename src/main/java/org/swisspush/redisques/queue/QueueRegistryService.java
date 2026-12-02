@@ -27,6 +27,7 @@ import org.swisspush.redisques.util.QueueStatisticsCollector;
 import org.swisspush.redisques.util.RedisClusterUtil;
 import org.swisspush.redisques.util.RedisquesConfiguration;
 import org.swisspush.redisques.util.RedisquesConfigurationProvider;
+import org.swisspush.redisques.util.ShutdownDeadline;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -68,6 +69,7 @@ public class QueueRegistryService {
     private final Semaphore activeQueueRegRefreshReqQuota;
     private final int emptyQueueLiveTimeMillis;
     private final QueueStatsService queueStatsService;
+    private final MessageConsumerManager consumerManager;
     private PeriodicSkipScheduler periodicSkipScheduler;
     protected Set<String> aliveConsumers = ConcurrentHashMap.newKeySet();
     private final Object stopLock = new Object();
@@ -80,21 +82,49 @@ public class QueueRegistryService {
     private Promise<Void> unregistrationsDrainedPromise;
     private Throwable unregistrationFailure;
     private final Set<String> queueUnregistrationsInProgress = new HashSet<>();
+    private final Set<String> pendingQueueRegistrationNames = ConcurrentHashMap.newKeySet();
+    private final Set<String> lateAcquisitionQuarantine = ConcurrentHashMap.newKeySet();
+    private final Set<String> pendingStopOwnershipReleases = ConcurrentHashMap.newKeySet();
+    private volatile boolean renewalAdmissionAllowed = true;
+    private Promise<Void> stopPromise;
+    private volatile ShutdownDeadline stopDeadline;
+    private boolean ownsStopDeadline;
+    private Future<Void> stopConsumerCleanupFuture;
+    private long keepAliveTimerId = -1;
+    private long quietCleanupTimerId = -1;
+    private long notExpiredQueueTimerId = -1;
+    private PeriodicSkipScheduler.Timer queueCheckTimer;
+    private PeriodicSkipScheduler.Timer activeRegistrationRefreshTimer;
 
 
     public Future<Void> stop() {
+        return stopWithDeadline(null, true);
+    }
+
+    public Future<Void> stop(ShutdownDeadline deadline) {
+        return stopWithDeadline(Objects.requireNonNull(deadline), false);
+    }
+
+    private Future<Void> stopWithDeadline(ShutdownDeadline deadline, boolean ownsDeadline) {
         Promise<Void> result;
         Promise<Void> registrationsDrained;
         Promise<Void> unregistrationsDrained;
         boolean noPendingRegistrations;
         boolean noPendingUnregistrations;
         Future<Void> runnerDrain;
+        ShutdownDeadline deadlineToUse;
         synchronized (stopLock) {
             if (stopFuture != null) {
                 return stopFuture;
             }
+            deadlineToUse = deadline == null
+                    ? new ShutdownDeadline(vertx, getConfiguration().getShutdownTimeoutMs())
+                    : deadline;
             stopping = true;
             result = Promise.promise();
+            stopPromise = result;
+            stopDeadline = deadlineToUse;
+            this.ownsStopDeadline = ownsDeadline;
             stopFuture = result.future();
             registrationsDrainedPromise = Promise.promise();
             registrationsDrained = registrationsDrainedPromise;
@@ -102,8 +132,19 @@ public class QueueRegistryService {
             unregistrationsDrainedPromise = Promise.promise();
             unregistrationsDrained = unregistrationsDrainedPromise;
             noPendingUnregistrations = activeQueueUnregistrations == 0;
-            runnerDrain = queueConsumerRunner.stopAcceptingAndDrain();
+            runnerDrain = queueConsumerRunner.stopAcceptingAndDrain(deadlineToUse);
         }
+        final ShutdownDeadline deadlineForStop = deadlineToUse;
+        deadlineForStop.setPhase("registry queue drain");
+        deadlineForStop.addDiagnosticSupplier(() -> "active queue work=" + queueConsumerRunner.getUnresolvedQueueNames());
+        deadlineForStop.addDiagnosticSupplier(() -> "pending registration queues=" + pendingQueueRegistrationNames);
+        deadlineForStop.addDiagnosticSupplier(this::pendingIdleReleaseDiagnostic);
+        deadlineForStop.addDiagnosticSupplier(() -> stopConsumerCleanupFuture != null && !stopConsumerCleanupFuture.isComplete()
+                ? "queue registry consumer unregister future pending" : null);
+        deadlineForStop.addDiagnosticSupplier(() -> "pending ownership releases=" + pendingStopOwnershipReleases);
+        deadlineForStop.addDiagnosticSupplier(() -> "late acquisition quarantine=" + lateAcquisitionQuarantine);
+        deadlineForStop.onExpire(failure -> expireStop(failure));
+        stopMaintenanceTimers();
         if (noPendingRegistrations) {
             registrationsDrained.tryComplete();
         }
@@ -111,9 +152,15 @@ public class QueueRegistryService {
             unregistrationsDrained.tryComplete();
         }
 
-        Future.join(runnerDrain, registrationsDrained.future(), unregistrationsDrained.future()).onComplete(drainResult -> {
+        Future<Void> drain = Future.join(runnerDrain, registrationsDrained.future(), unregistrationsDrained.future()).mapEmpty();
+        deadlineForStop.within(drain, "draining accepted queue work; unresolved queues="
+                + queueConsumerRunner.getUnresolvedQueueNames()).onComplete(drainResult -> {
+            if (deadlineForStop.isExpired()) {
+                return;
+            }
             queueStatisticsCollector.stop();
             if (drainResult.failed()) {
+                stopRenewalTimers();
                 cleanupStopConsumers(drainResult.cause(), result);
                 return;
             }
@@ -124,33 +171,94 @@ public class QueueRegistryService {
                 unregistrationError = unregistrationFailure;
             }
             if (registrationError != null) {
+                stopRenewalTimers();
                 cleanupStopConsumers(registrationError, result);
                 return;
             }
             if (unregistrationError != null) {
+                stopRenewalTimers();
                 cleanupStopConsumers(unregistrationError, result);
                 return;
             }
 
-            unregisterOwnedQueuesForStop().onComplete(unregisterResult -> {
+            stopRenewalTimers();
+            deadlineForStop.setPhase("atomic ownership release; owned queues=" + queueConsumerRunner.getMyQueues().keySet());
+                unregisterOwnedQueuesForStop().onComplete(unregisterResult -> {
+                if (deadlineForStop.isExpired()) {
+                    return;
+                }
                 cleanupStopConsumers(unregisterResult.failed() ? unregisterResult.cause() : null, result);
             });
         });
         return stopFuture;
     }
 
+    public void expireStop(ShutdownDeadline.ShutdownTimeoutException failure) {
+        synchronized (stopLock) {
+            stopping = true;
+        }
+        queueStatisticsCollector.stop();
+        stopRenewalTimers();
+        queueConsumerRunner.expireStop(failure);
+        Promise<Void> result = stopPromise;
+        if (result != null) {
+            cleanupStopConsumers(failure, result);
+            result.tryFail(failure);
+        }
+    }
+
+    private void stopMaintenanceTimers() {
+        if (queueCheckTimer != null) {
+            queueCheckTimer.cancel();
+            queueCheckTimer = null;
+        }
+        if (quietCleanupTimerId >= 0) {
+            vertx.cancelTimer(quietCleanupTimerId);
+            quietCleanupTimerId = -1;
+        }
+        if (notExpiredQueueTimerId >= 0) {
+            vertx.cancelTimer(notExpiredQueueTimerId);
+            notExpiredQueueTimerId = -1;
+        }
+    }
+
+    private void stopRenewalTimers() {
+        renewalAdmissionAllowed = false;
+        stopMaintenanceTimers();
+        if (keepAliveTimerId >= 0) {
+            vertx.cancelTimer(keepAliveTimerId);
+            keepAliveTimerId = -1;
+        }
+        if (activeRegistrationRefreshTimer != null) {
+            activeRegistrationRefreshTimer.cancel();
+            activeRegistrationRefreshTimer = null;
+        }
+    }
+
     private void cleanupStopConsumers(Throwable earlierFailure, Promise<Void> result) {
-        Future.join(unregisterAll(Arrays.asList(consumersMessageConsumer, uidMessageConsumer, notifyConsumer)),
-                        queueConsumerRunner.unregisterConsumers())
-                .onComplete(cleanupResult -> {
-                    if (earlierFailure != null) {
-                        result.tryFail(earlierFailure);
-                    } else if (cleanupResult.failed()) {
-                        result.tryFail(cleanupResult.cause());
-                    } else {
-                        result.tryComplete();
-                    }
-                });
+        stopConsumersCleanup().onComplete(cleanupResult -> {
+            if (ownsStopDeadline && stopDeadline != null) {
+                stopDeadline.complete();
+            }
+            if (earlierFailure != null) {
+                result.tryFail(earlierFailure);
+            } else if (cleanupResult.failed()) {
+                result.tryFail(cleanupResult.cause());
+            } else {
+                result.tryComplete();
+            }
+        });
+    }
+
+    private Future<Void> stopConsumersCleanup() {
+        synchronized (stopLock) {
+            if (stopConsumerCleanupFuture == null) {
+                stopConsumerCleanupFuture = Future.join(
+                        unregisterAll(Arrays.asList(consumersMessageConsumer, uidMessageConsumer, notifyConsumer)),
+                        queueConsumerRunner.unregisterConsumers()).mapEmpty();
+            }
+            return stopConsumerCleanupFuture;
+        }
     }
 
     public QueueRegistryService(Vertx vertx, RedisService redisService, RedisquesConfigurationProvider configurationProvider,
@@ -166,6 +274,7 @@ public class QueueRegistryService {
         this.periodicSkipScheduler = new PeriodicSkipScheduler(vertx);
         this.metrics = metrics;
         this.queueStatsService = queueStatsService;
+        this.consumerManager = consumerManager;
         this.queueStatisticsCollector = queueStatisticsCollector;
         this.checkQueueRequestsQuota = checkQueueRequestsQuota;
         this.activeQueueRegRefreshReqQuota = activeQueueRegRefreshReqQuota;
@@ -176,6 +285,7 @@ public class QueueRegistryService {
 
         consumerLockTime = getConfiguration().getConsumerLockMultiplier() * getConfiguration().getRefreshPeriod(); // lock is kept twice as long as its refresh interval -> never expires as long as the consumer ('we') are alive
         queueConsumerRunner = new QueueConsumerRunner(vertx, redisService, metrics, queueStatsService, keyspaceHelper, configurationProvider, exceptionFactory, queueStatisticsCollector, queueConfigurationProvider, consumerManager);
+        queueConsumerRunner.setRenewalAdmission(this::isRenewalAdmissionAllowed);
         upperBoundParallel = new UpperBoundParallel(vertx, exceptionFactory);
 
         // the time we let an empty queue live before we deregister ourselves
@@ -207,8 +317,7 @@ public class QueueRegistryService {
     public Future<Void> unregisterAll(Collection<MessageConsumer<?>> consumers) {
         List<Future<?>> futures = consumers.stream()
                 .filter(Objects::nonNull)
-                .filter(MessageConsumer::isRegistered)
-                .map(MessageConsumer::unregister)
+                .map(consumerManager::unregister)
                 .collect(Collectors.toList());
 
         if (futures.isEmpty()) return Future.succeededFuture();
@@ -244,14 +353,23 @@ public class QueueRegistryService {
         // update 2 heartbeat timestamp per refresh period
         final long periodMs = Math.max(getConfiguration().getRefreshPeriod() / 2 * 1000L, 1000L);
 
-        vertx.setPeriodic(periodMs, event -> {
+        keepAliveTimerId = vertx.setPeriodic(periodMs, event -> {
+            if (!isRenewalAdmissionAllowed()) {
+                return;
+            }
             updateConsumerIdAndRemoveExpired(keyspaceHelper.getVerticleUid(), keyLiveTime).onComplete(event2 -> {
+                if (!isRenewalAdmissionAllowed()) {
+                    return;
+                }
                 if (event2.failed()) {
                     log.warn("failed to update alive consumer live key for {}", keyspaceHelper.getVerticleUid(), event2.cause());
                 } else {
                     log.debug("RedisQues consumer {} keep alive updated", keyspaceHelper.getVerticleUid());
                 }
                 getAllValidConsumerIds(keyLiveTime).onComplete(event1 -> {
+                    if (!isRenewalAdmissionAllowed()) {
+                        return;
+                    }
                     if (event1.failed()) {
                         log.warn("failed to get alive consumer list", event1.cause());
                         return;
@@ -292,7 +410,7 @@ public class QueueRegistryService {
                 .arg("0")
                 .arg("-1"));
 
-        redisService.batch(requests).onComplete(res -> {
+        redisService.batch(requests, this::isRenewalAdmissionAllowed).onComplete(res -> {
             if (res.failed()) {
                 log.error("failed to fetch alive consumer list", res.cause());
                 promise.fail(res.cause());
@@ -337,7 +455,7 @@ public class QueueRegistryService {
                 .arg("0")
                 .arg(String.valueOf(expireScore)));
 
-        redisService.batch(requests).onComplete(res -> {
+        redisService.batch(requests, this::isRenewalAdmissionAllowed).onComplete(res -> {
             if (res.failed()) {
                 log.warn("failed to add or update live consumer id{}", consumerId, res.cause());
                 promise.fail(res.cause());
@@ -367,7 +485,7 @@ public class QueueRegistryService {
     }
 
     void registerQueue(String queueName) {
-        if (!beginQueueRegistration()) {
+        if (!beginQueueRegistration(queueName)) {
             return;
         }
         log.debug("RedisQues Got registration request for queue {} from consumer: {}", queueName, keyspaceHelper.getVerticleUid());
@@ -375,6 +493,24 @@ public class QueueRegistryService {
         tryRegister(keyspaceHelper.getConsumersPrefix() + queueName, keyspaceHelper.getVerticleUid()).onComplete(new Handler<AsyncResult<Boolean>>() {
             @Override
             public void handle(AsyncResult<Boolean> event) {
+                if (isDeadlineExpired()) {
+                    if (event.succeeded() && Boolean.TRUE.equals(event.result())) {
+                        queueConsumerRunner.blockQueueAndDrain(queueName)
+                                .compose(drained -> redisService.releaseOwnership(
+                                        keyspaceHelper.getConsumersPrefix() + queueName,
+                                        keyspaceHelper.getVerticleUid()).mapEmpty())
+                                .onComplete(release -> {
+                                    if (release.failed()) {
+                                        lateAcquisitionQuarantine.add(queueName);
+                                        log.warn("Retaining late queue registration {} because release was not confirmed", queueName, release.cause());
+                                    }
+                                    finishQueueRegistration(queueName);
+                                });
+                    } else {
+                        finishQueueRegistration(queueName);
+                    }
+                    return;
+                }
                 try {
                     if (event.succeeded()) {
                         boolean setDone = event.result() != null && event.result();
@@ -399,26 +535,28 @@ public class QueueRegistryService {
                         }
                     }
                 } finally {
-                    finishQueueRegistration();
+                    finishQueueRegistration(queueName);
                 }
             }
         });
     }
 
-    private boolean beginQueueRegistration() {
+    private boolean beginQueueRegistration(String queueName) {
         synchronized (stopLock) {
             if (stopping) {
                 return false;
             }
             activeQueueRegistrations++;
+            pendingQueueRegistrationNames.add(queueName);
             return true;
         }
     }
 
-    private void finishQueueRegistration() {
+    private void finishQueueRegistration(String queueName) {
         Promise<Void> drained = null;
         synchronized (stopLock) {
             activeQueueRegistrations--;
+            pendingQueueRegistrationNames.remove(queueName);
             if (stopping && activeQueueRegistrations == 0) {
                 drained = registrationsDrainedPromise;
             }
@@ -442,6 +580,20 @@ public class QueueRegistryService {
         }
     }
 
+    private boolean isDeadlineExpired() {
+        return stopDeadline != null && stopDeadline.isExpired();
+    }
+
+    private boolean isRenewalAdmissionAllowed() {
+        return renewalAdmissionAllowed && !isDeadlineExpired();
+    }
+
+    private String pendingIdleReleaseDiagnostic() {
+        synchronized (stopLock) {
+            return "pending idle releases=" + queueUnregistrationsInProgress;
+        }
+    }
+
     // QueueRegistry
     public Future<Boolean> tryRegister(String queueName, String uid) {
         return redisService.setNxPx(queueName, uid, true, 1000L * consumerLockTime);
@@ -453,10 +605,13 @@ public class QueueRegistryService {
         if (handler == null) {
             throw new RuntimeException("Handler must be set");
         } else {
-            vertx.executeBlocking(() -> redisService.expire(consumerKey, String.valueOf(consumerLockTime)), false)
-                    .compose((Future<Response> tooManyNestedFutures) -> tooManyNestedFutures)
+            redisService.refreshOwnershipAndGet(consumerKey, keyspaceHelper.getVerticleUid(),
+                            1000L * consumerLockTime, this::isRenewalAdmissionAllowed)
                     .onComplete(event -> {
-                        getQueueConsumerRunner().updateLastRefreshRegistrationTimeStamp(queueName);
+                        if (isRenewalAdmissionAllowed() && event.succeeded() && event.result() != null
+                                && keyspaceHelper.getVerticleUid().equals(event.result().toString())) {
+                            getQueueConsumerRunner().updateLastRefreshRegistrationTimeStamp(queueName);
+                        }
                         handler.handle(event);
                     });
         }
@@ -467,38 +622,43 @@ public class QueueRegistryService {
      * @param queueNames
      * @return a list of response of each refresh
      */
-    public Future<List<Response>> batchRefreshRegistration(List<String> queueNames) {
+    public Future<List<Boolean>> batchRefreshRegistration(List<String> queueNames) {
         if (queueNames == null || queueNames.isEmpty()) {
             log.debug("Got empty queue names for refresh registration");
             return Future.succeededFuture(new ArrayList<>());
         }
-        Promise<List<Response>> promise = Promise.promise();
-
         log.debug("RedisQues Refreshing registration of {} queue consumers, expire in {} s",
                 queueNames.size(), consumerLockTime);
         final String consumersPrefix = keyspaceHelper.getConsumersPrefix();
-        List<Request> requests = new ArrayList<>(queueNames.size());
+        List<Future<Boolean>> renewals = new ArrayList<>(queueNames.size());
+        Map<String, QueueProcessingState> expectedStates = new HashMap<>();
         for (String queueName : queueNames) {
             String consumerKey = consumersPrefix + queueName;
-            requests.add(Request.cmd(Command.EXPIRE)
-                    .arg(consumerKey)
-                    .arg(String.valueOf(consumerLockTime)));
+            expectedStates.put(queueName, queueConsumerRunner.getMyQueues().get(queueName));
+            renewals.add(redisService.renewOwnership(consumerKey, keyspaceHelper.getVerticleUid(),
+                    1000L * consumerLockTime, this::isRenewalAdmissionAllowed));
             metrics.perQueueMetricsRefresh(queueName);
         }
-
-        // consumersPrefix is fixed slot, key, so safe to call with batch command directly.
-        redisService.batch(requests).onComplete(event -> {
-            if (event.failed()) {
-                log.error("batchRefreshRegistration failed with message: {}", event.cause().getMessage());
-                promise.fail(event.cause());
-            } else {
-                for (String queueName : queueNames) {
-                    getQueueConsumerRunner().updateLastRefreshRegistrationTimeStamp(queueName);
-                }
-                promise.complete(event.result());
+        return Future.all(renewals).compose(ignored -> {
+            if (!isRenewalAdmissionAllowed()) {
+                return Future.failedFuture("Queue registration renewal admission is closed");
             }
+            List<Boolean> results = new ArrayList<>(renewals.size());
+            for (int i = 0; i < renewals.size(); i++) {
+                String queueName = queueNames.get(i);
+                Boolean renewed = renewals.get(i).result();
+                results.add(renewed);
+                if (Boolean.TRUE.equals(renewed)) {
+                    queueConsumerRunner.updateLastRefreshRegistrationTimeStamp(queueName);
+                } else {
+                    QueueProcessingState expectedState = expectedStates.get(queueName);
+                    if (expectedState != null && queueConsumerRunner.getMyQueues().remove(queueName, expectedState)) {
+                        queueStatsService.dequeueStatisticRemoveFromLocal(queueName);
+                    }
+                }
+            }
+            return Future.succeededFuture(results);
         });
-        return promise.future();
     }
 
     /**
@@ -549,11 +709,15 @@ public class QueueRegistryService {
         // Periodic refresh of my registrations on active queues.
         final long periodMs = getConfiguration().getRefreshPeriod() * 1000L;
         final int activeQueueRegRefreshReqQuotaAcquireRetryTime = getConfiguration().getActiveQueueRegRefreshReqQuotaAcquireRetryTimeMs();
-        periodicSkipScheduler.setPeriodic(periodMs, "registerActiveQueueRegistrationRefresh", new Consumer<Runnable>() {
+        activeRegistrationRefreshTimer = periodicSkipScheduler.setPeriodic(periodMs, "registerActiveQueueRegistrationRefresh", new Consumer<Runnable>() {
             Iterator<Map<String, QueueProcessingState>> iter;
 
             @Override
             public void accept(Runnable onPeriodicDone) {
+                if (!isRenewalAdmissionAllowed()) {
+                    onPeriodicDone.run();
+                    return;
+                }
 
                 // Need a copy to prevent concurrent modification issuses.
                 List<Map<String, QueueProcessingState>> myQueueSplitClone = splitMap(getSortedMyQueueClone(queueConsumerRunner.getMyQueues()), RedisService.MAX_COMMANDS_IN_BATCH);
@@ -562,6 +726,10 @@ public class QueueRegistryService {
                 upperBoundParallel.request(activeQueueRegRefreshReqQuota, activeQueueRegRefreshReqQuotaAcquireRetryTime, iter, new UpperBoundParallel.Mentor<>() {
                     @Override
                     public boolean runOneMore(BiConsumer<Throwable, Void> onQueueDone, Iterator<Map<String, QueueProcessingState>> iter) {
+                        if (!isRenewalAdmissionAllowed()) {
+                            onQueueDone.accept(null, null);
+                            return false;
+                        }
                         batchRefreshConsumerRegistration(onQueueDone);
                         return iter.hasNext();
                     }
@@ -570,6 +738,9 @@ public class QueueRegistryService {
                     public boolean onError(Throwable ex, Iterator<Map<String, QueueProcessingState>> iter) {
                         if (log.isWarnEnabled()) {
                             log.warn("TODO error handling", exceptionFactory.newException(ex));
+                        }
+                        if (!isRenewalAdmissionAllowed()) {
+                            return false;
                         }
                         // just continue to refresh next one
                         return true;
@@ -583,6 +754,10 @@ public class QueueRegistryService {
             }
 
             void batchRefreshConsumerRegistration(BiConsumer<Throwable, Void> onQueueDone) {
+                if (!isRenewalAdmissionAllowed()) {
+                    onQueueDone.accept(null, null);
+                    return;
+                }
                 if (iter.hasNext()) {
                     Map<String, QueueProcessingState> mapPerSet = iter.next();
                     List<String> queueNames = new ArrayList<>(RedisService.MAX_COMMANDS_IN_BATCH);
@@ -600,6 +775,10 @@ public class QueueRegistryService {
                         return;
                     }
                     batchCheckIfImStillTheRegisteredConsumer(queueNames, keyspaceHelper.getVerticleUid()).onComplete(event -> {
+                        if (!isRenewalAdmissionAllowed()) {
+                            onQueueDone.accept(null, null);
+                            return;
+                        }
                         if (event.failed()) {
                             log.error("Failed to get queue consumer for queues", event.cause());
                             onQueueDone.accept(event.cause(), null);
@@ -624,11 +803,19 @@ public class QueueRegistryService {
                                     return;
                                 }
 
-                                int refreshRegistrationErrorCounter = countErrorsAndNulls(event1.result());
+                                int refreshRegistrationErrorCounter = countFailedRenewals(event1.result());
                                 if (refreshRegistrationErrorCounter > 0) {
                                     log.warn("() queue failed to update queues registration", event1.cause());
                                 }
+                                if (!isRenewalAdmissionAllowed()) {
+                                    onQueueDone.accept(null, null);
+                                    return;
+                                }
                                 updateTimestampsWithOverwrite(myQueueNames).onComplete(event2 -> {
+                                    if (!isRenewalAdmissionAllowed()) {
+                                        onQueueDone.accept(null, null);
+                                        return;
+                                    }
                                     if (event2.failed()) {
                                         log.warn("failed to batch update queues timestamp", event2.cause());
                                         onQueueDone.accept(event2.cause(), null);
@@ -744,61 +931,26 @@ public class QueueRegistryService {
                 promise.fail(drainResult.cause());
                 return;
             }
-            if (isStopping() || !canUnregisterQueue(queueName, expectedState, requireReady)) {
+            if (isStopping() || isDeadlineExpired() || !canUnregisterQueue(queueName, expectedState, requireReady)) {
                 promise.complete();
                 return;
             }
-
-            refreshRegistration(queueName, refreshResult -> {
-                if (isStopping() || !canUnregisterQueue(queueName, expectedState, requireReady)) {
-                    promise.complete();
+            final String consumerKey = keyspaceHelper.getConsumersPrefix() + queueName;
+            metrics.perQueueMetricsRefresh(queueName);
+            redisService.releaseOwnership(consumerKey, keyspaceHelper.getVerticleUid()).onComplete(releaseResult -> {
+                if (releaseResult.failed()) {
+                    promise.fail(releaseResult.cause());
                     return;
                 }
-                if (refreshResult.failed()) {
-                    log.warn("TODO error handling", exceptionFactory.newException(
-                            "refreshRegistration(" + queueName + ") failed", refreshResult.cause()));
+                if (!queueConsumerRunner.getMyQueues().remove(queueName, expectedState)) {
+                    promise.fail("Queue state changed during unregister for " + queueName);
+                    return;
                 }
-                metrics.perQueueMetricsRefresh(queueName);
-                final String consumerKey = keyspaceHelper.getConsumersPrefix() + queueName;
-                redisService.get(consumerKey).onComplete(getEvent -> {
-                    if (isStopping() || !canUnregisterQueue(queueName, expectedState, requireReady)) {
-                        promise.complete();
-                        return;
-                    }
-                    if (getEvent.failed()) {
-                        promise.fail(getEvent.cause());
-                        return;
-                    }
-                    String consumer = Objects.toString(getEvent.result(), "");
-                    if (!keyspaceHelper.getVerticleUid().equals(consumer)) {
-                        if (queueConsumerRunner.getMyQueues().remove(queueName, expectedState)) {
-                            queueStatsService.dequeueStatisticRemoveFromLocal(queueName);
-                        }
-                        promise.complete();
-                        return;
-                    }
-                    if (!canUnregisterQueue(queueName, expectedState, requireReady)) {
-                        promise.complete();
-                        return;
-                    }
-                    redisService.del(Collections.singletonList(consumerKey)).onComplete(delResult -> {
-                        if (delResult.failed()) {
-                            promise.fail(delResult.cause());
-                            return;
-                        }
-                        if (delResult.result() == null || delResult.result().type() == ResponseType.ERROR) {
-                            promise.fail("Redis DEL returned no valid response for " + consumerKey);
-                            return;
-                        }
-                        if (!queueConsumerRunner.getMyQueues().remove(queueName, expectedState)) {
-                            promise.fail("Queue state changed during unregister for " + queueName);
-                            return;
-                        }
-                        queueStatsService.dequeueStatisticRemoveFromLocal(queueName);
-                        metrics.perQueueMetricsRemove(queueName);
-                        promise.complete();
-                    });
-                });
+                queueStatsService.dequeueStatisticRemoveFromLocal(queueName);
+                if (Boolean.TRUE.equals(releaseResult.result())) {
+                    metrics.perQueueMetricsRemove(queueName);
+                }
+                promise.complete();
             });
         });
         return promise.future();
@@ -849,28 +1001,19 @@ public class QueueRegistryService {
 
     private Future<Void> unregisterQueueForStop(String queueName, QueueProcessingState expectedState) {
         String consumerKey = keyspaceHelper.getConsumersPrefix() + queueName;
-        // The normal registration refresh continues renewing ownership while attempts drain. Do not extend
-        // a key here: shutdown is handing it off, so only inspect its current owner before release.
-        return redisService.get(consumerKey)
-                .compose(ownerResponse -> {
-                    if (ownerResponse != null && ownerResponse.type() == ResponseType.ERROR) {
-                        return Future.failedFuture("Redis GET returned an error for " + consumerKey);
-                    }
-                    String owner = Objects.toString(ownerResponse, "");
-                    if (!keyspaceHelper.getVerticleUid().equals(owner)) {
-                        removeStoppedQueueState(queueName, expectedState);
-                        return Future.succeededFuture();
-                    }
-                    // This GET/DEL pair is not an atomic owner-checked release; atomic fencing remains a separate concern.
-                    return redisService.del(Collections.singletonList(consumerKey)).compose(deleteResponse -> {
-                        if (deleteResponse == null || deleteResponse.type() == ResponseType.ERROR) {
-                            return Future.failedFuture("Redis DEL returned no valid response for " + consumerKey);
-                        }
-                        removeStoppedQueueState(queueName, expectedState);
-                        metrics.perQueueMetricsRemove(queueName);
-                        return Future.succeededFuture();
-                    });
-                });
+        if (isDeadlineExpired()) {
+            return Future.failedFuture("Shutdown deadline expired before releasing " + queueName);
+        }
+        pendingStopOwnershipReleases.add(queueName);
+        return redisService.releaseOwnership(consumerKey, keyspaceHelper.getVerticleUid()).compose(released -> {
+            // A completed conditional release can update bookkeeping after timeout, but the terminal
+            // shutdown future remains failed and this queue is never dispatched again.
+            removeStoppedQueueState(queueName, expectedState);
+            if (Boolean.TRUE.equals(released)) {
+                metrics.perQueueMetricsRemove(queueName);
+            }
+            return Future.<Void>succeededFuture();
+        }).onComplete(ignored -> pendingStopOwnershipReleases.remove(queueName));
     }
 
     private void removeStoppedQueueState(String queueName, QueueProcessingState expectedState) {
@@ -916,7 +1059,7 @@ public class QueueRegistryService {
     }
 
     private void registerQueueCheck() {
-        periodicSkipScheduler.setPeriodic(configurationProvider.configuration().getCheckIntervalTimerMs(), "checkQueues", onDone -> {
+        queueCheckTimer = periodicSkipScheduler.setPeriodic(configurationProvider.configuration().getCheckIntervalTimerMs(), "checkQueues", onDone -> {
             int checkInterval = configurationProvider.configuration().getCheckInterval();
             redisService.setNxPx(keyspaceHelper.getQueueCheckLastExecKey(), String.valueOf(currentTimeMillis()), true, 1000L * checkInterval).compose(aBoolean -> {
                 log.info("periodic queue check is triggered now");
@@ -1041,7 +1184,7 @@ public class QueueRegistryService {
                                                 return;
                                             }
 
-                                            int refreshRegistrationErrorCounter = countErrorsAndNulls(event2.result());
+                                            int refreshRegistrationErrorCounter = countFailedRenewals(event2.result());
                                             if (refreshRegistrationErrorCounter > 0) {
                                                 log.warn("() queue failed to update queues registration", event2.cause());
                                             }
@@ -1195,6 +1338,10 @@ public class QueueRegistryService {
         return count;
     }
 
+    private int countFailedRenewals(List<Boolean> renewals) {
+        return (int) renewals.stream().filter(renewed -> !Boolean.TRUE.equals(renewed)).count();
+    }
+
     /**
      * Remove queues from the sorted set that are timestamped before a limit time.
      *
@@ -1217,7 +1364,7 @@ public class QueueRegistryService {
             return; // disabled
         }
         final long periodMs = configurationProvider.configuration().getRefreshPeriod() * 1000L;
-        vertx.setPeriodic(10000, periodMs, event -> {
+        quietCleanupTimerId = vertx.setPeriodic(10000, periodMs, event -> {
             if (!isStopping()) {
                 unregisterRedisQueueConsumers(UnregisterConsumerType.QUIET_FOR_SOMETIME);
             }
@@ -1255,17 +1402,17 @@ public class QueueRegistryService {
                 promise.complete();
             } else if (!aliveConsumers.contains(consumer)) {
                 log.info("RedisQues consumer {} of queue {} does not exist.", consumer, queueName);
-                redisService.del(Collections.singletonList(key)).onComplete(result -> {
+                redisService.releaseOwnership(key, consumer).onComplete(result -> {
                     if (result.failed()) {
                         log.warn("Failed to remove consumer '{}'", key, exceptionFactory.newException(result.cause()));
                     } else {
-                        if (result.result() != null && result.result().toInteger() == 1) {
+                        if (Boolean.TRUE.equals(result.result())) {
                             log.info("consumer key {} removed", key);
                             // need find a new consumer for this queue, let's make a peer become consumer
                             log.debug("RedisQues Sending new registration request for queue {}", queueName);
                             eb.send(keyspaceHelper.getConsumersAddress(), queueName);
                         } else {
-                            log.info("Can't delete consumer key {}, result {}, it may delete by another consumer, skip.", key, result.result().toInteger());
+                            log.info("Can't delete consumer key {}, result {}, it may delete by another consumer, skip.", key, result.result());
                         }
                     }
                     promise.complete();
@@ -1281,7 +1428,10 @@ public class QueueRegistryService {
     }
 
     private void registerNotExpiredQueueCheck() {
-        vertx.setPeriodic(20 * 1000, event -> {
+        notExpiredQueueTimerId = vertx.setPeriodic(20 * 1000, event -> {
+            if (isDeadlineExpired()) {
+                return;
+            }
             if (!log.isDebugEnabled()) {
                 return;
             }

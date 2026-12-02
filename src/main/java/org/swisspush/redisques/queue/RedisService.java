@@ -28,6 +28,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -123,9 +124,125 @@ public class RedisService {
      * @return a {@link Future} containing the popped value, or null if empty
      */
     public Future<Response> lpop(List<String> args) {
-        return redis().compose((RedisAPI redisAPI) ->
-                redisAPI.lpop(args)
-        );
+        return lpop(args, () -> true);
+    }
+
+    /**
+     * Removes and returns the first element of a list if submission is still allowed.
+     * The guard is checked after RedisAPI has resolved and immediately before submitting
+     * LPOP. It does not cancel commands already submitted or queued by the client.
+     *
+     * @param args Redis list key
+     * @param maySubmit returns whether the destructive command may be submitted
+     * @return a {@link Future} containing the popped value, or a failed future if submission is denied
+     */
+    public Future<Response> lpop(List<String> args, BooleanSupplier maySubmit) {
+        return redis().compose(redisAPI -> {
+            if (!maySubmit.getAsBoolean()) {
+                return Future.failedFuture("LPOP submission denied by guard");
+            }
+            return redisAPI.lpop(args);
+        });
+    }
+
+    /**
+     * Deletes an ownership key only if its current value matches the expected owner.
+     *
+     * @param key ownership key
+     * @param expectedOwner expected stored owner
+     * @return true if the key was removed, false if absent or owned by someone else
+     */
+    public Future<Boolean> releaseOwnership(String key, String expectedOwner) {
+        String script = "local owner = redis.call('GET', KEYS[1]); " +
+                "if owner == ARGV[1] then return redis.call('DEL', KEYS[1]); end; " +
+                "return 0";
+        return redis().compose(redisAPI -> redisAPI.eval(Arrays.asList(script, "1", key, expectedOwner)))
+                .map(this::ownershipResult);
+    }
+
+    /**
+     * Renews an ownership key's lease only if its current value matches the expected owner.
+     *
+     * @param key ownership key
+     * @param expectedOwner expected stored owner
+     * @param leaseMillis lease duration in milliseconds
+     * @return true if the lease was renewed, false if absent or owned by someone else
+     */
+    public Future<Boolean> renewOwnership(String key, String expectedOwner, long leaseMillis) {
+        return renewOwnership(key, expectedOwner, leaseMillis, () -> true);
+    }
+
+    /**
+     * Renews an ownership key's lease only if its current value matches the expected owner
+     * and submission is still allowed. The guard does not cancel commands already submitted
+     * or queued by the client.
+     *
+     * @param key ownership key
+     * @param expectedOwner expected stored owner
+     * @param leaseMillis lease duration in milliseconds
+     * @param maySubmit returns whether the command may be submitted
+     * @return true if the lease was renewed, false if absent or owned by someone else
+     */
+    public Future<Boolean> renewOwnership(String key, String expectedOwner, long leaseMillis, BooleanSupplier maySubmit) {
+        String script = "local owner = redis.call('GET', KEYS[1]); " +
+                "if owner == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]); end; " +
+                "return 0";
+        return redis().compose(redisAPI -> {
+                    if (!maySubmit.getAsBoolean()) {
+                        return Future.failedFuture("Ownership renewal submission denied by guard");
+                    }
+                    return redisAPI.eval(Arrays.asList(script, "1", key, expectedOwner, String.valueOf(leaseMillis)));
+                })
+                .map(this::ownershipResult);
+    }
+
+    /**
+     * Returns the current owner and renews the lease only when it matches the expected owner.
+     *
+     * @param key ownership key
+     * @param expectedOwner expected stored owner
+     * @param leaseMillis lease duration in milliseconds
+     * @return the original stored owner, or null if absent
+     */
+    public Future<Response> refreshOwnershipAndGet(String key, String expectedOwner, long leaseMillis) {
+        return refreshOwnershipAndGet(key, expectedOwner, leaseMillis, () -> true);
+    }
+
+    /**
+     * Returns the current owner and renews the lease only when it matches the expected owner
+     * and submission is still allowed. The guard does not cancel commands already submitted
+     * or queued by the client.
+     *
+     * @param key ownership key
+     * @param expectedOwner expected stored owner
+     * @param leaseMillis lease duration in milliseconds
+     * @param maySubmit returns whether the command may be submitted
+     * @return the original stored owner, or null if absent
+     */
+    public Future<Response> refreshOwnershipAndGet(String key, String expectedOwner, long leaseMillis, BooleanSupplier maySubmit) {
+        String script = "local owner = redis.call('GET', KEYS[1]); " +
+                "if owner == ARGV[1] then redis.call('PEXPIRE', KEYS[1], ARGV[2]); end; " +
+                "return owner";
+        return redis().compose(redisAPI -> {
+            if (!maySubmit.getAsBoolean()) {
+                return Future.failedFuture("Ownership refresh submission denied by guard");
+            }
+            return redisAPI.eval(Arrays.asList(script, "1", key, expectedOwner, String.valueOf(leaseMillis)));
+        });
+    }
+
+    private boolean ownershipResult(Response response) {
+        if (response == null) {
+            throw new IllegalStateException("Invalid Redis ownership response: null");
+        }
+        String value = response.toString();
+        if ("1".equals(value)) {
+            return true;
+        }
+        if ("0".equals(value)) {
+            return false;
+        }
+        throw new IllegalStateException("Invalid Redis ownership response: " + value);
     }
 
     /**
@@ -616,12 +733,28 @@ public class RedisService {
      * @return a list of responses
      */
     public Future<List<Response>> batch(List<Request> batchCmd) {
+        return batch(batchCmd, () -> true);
+    }
+
+    /**
+     * Executes a list of commands in a pipeline if submission is still allowed. The guard
+     * is checked after the Redis connection resolves and does not cancel commands already
+     * submitted or queued by the client.
+     *
+     * @param batchCmd Redis commands to execute as a batch
+     * @param maySubmit returns whether the batch may be submitted
+     * @return a list of responses
+     */
+    public Future<List<Response>> batch(List<Request> batchCmd, BooleanSupplier maySubmit) {
         if (batchCmd.size() > MAX_COMMANDS_IN_BATCH) {
             throw new IllegalArgumentException("batchCmd exceeds max commands in batch");
         }
-        return redisProvider.redisConnection().compose((RedisConnection connection) ->
-                connection.batch(batchCmd)
-        );
+        return redisProvider.redisConnection().compose(connection -> {
+            if (!maySubmit.getAsBoolean()) {
+                return Future.failedFuture("Redis batch submission denied by guard");
+            }
+            return connection.batch(batchCmd);
+        });
     }
 
 

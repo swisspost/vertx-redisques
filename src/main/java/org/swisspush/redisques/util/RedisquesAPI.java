@@ -36,6 +36,7 @@ public class RedisquesAPI {
     public static final String QUEUES = "queues";
     public static final String UNLOCK = "unlock";
     public static final String OPERATION = "operation";
+    public static final String SHUTDOWN_TIMEOUT_MS = "shutdownTimeoutMs";
     public static final String REQUESTED_BY = "requestedBy";
     public static final String TIMESTAMP = "timestamp";
     public static final String BULK_DELETE = "bulkDelete";
@@ -155,6 +156,10 @@ public class RedisquesAPI {
 
     public static JsonObject buildCheckOperation() {
         return buildOperation(QueueOperation.check);
+    }
+
+    public static JsonObject buildStopOperation(long timeoutMs) {
+        return buildOperation(QueueOperation.stop, new JsonObject().put(SHUTDOWN_TIMEOUT_MS, timeoutMs));
     }
 
     public static JsonObject buildEnqueueOperation(String queueName, String message) {

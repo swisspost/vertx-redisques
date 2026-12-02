@@ -52,6 +52,7 @@ The following configuration values are available:
 | processor-address                                      | redisques-processor             | Address of message processors                                                                                                                                                                                    |
 | refresh-period                                         | 10                              | The frequency [s] of consumers refreshing their subscriptions to consume                                                                                                                                         |
 | processorTimeout                                       | 240000                          | The timeout [ms] to wait for the queue processor to answer the event bus message                                                                                                                                 |
+| shutdownTimeoutMs                                      | 240000                          | Total shutdown budget [ms], including draining, ownership release and cleanup. Valid range: 1..2147483647.                                                                                                      |
 | processorDelayMax                                      | 0                               | The maximum delay [ms] to wait between queue items before notify the consumer                                                                                                                                    |
 | redisHost                                              | localhost                       | The host where redis is running on                                                                                                                                                                               |
 | redisPort                                              | 6379                            | The port where redis is running on                                                                                                                                                                               |
@@ -142,6 +143,41 @@ JsonObject json  = new RedisquesConfiguration().asJsonObject();
 ```
 
 ## RedisQues APIs
+
+### Awaitable queue-owner shutdown
+
+For a deployed `RedisQues` instance, call `shutdown()` to use `shutdownTimeoutMs`,
+or `shutdown(long timeoutMs)` to supply the total budget in milliseconds. Native
+verticle stop joins the same lifecycle. The first call establishes the budget;
+later calls share its completion/failure and do not restart, extend or shorten it.
+
+```java
+redisQues.shutdown(30_000).onComplete(result -> {
+    if (result.succeeded()) {
+        // Accepted processor replies and dequeues, ownership release, and cleanup have settled.
+        // Now stop the processor verticles and remaining application resources.
+    } else {
+        // Report the failure and unresolved operations; do not assume work was cancelled.
+    }
+});
+```
+
+Keep processor verticles available while queue owners drain. Shutdown stops new
+local acquisition, processing and retries, but does not empty the backlog or
+globally pause peers. A successful reply remains in flight until its dequeue
+outcome settles. Ownership release and renewal are conditional on the expected
+owner, using single-key atomic Redis operations.
+
+On deadline expiry, shutdown fails with phase/unresolved-work diagnostics,
+blocks new local dequeue/renewal submissions, and initiates best-effort cleanup.
+A failed result is **not** confirmation that cleanup finished. Queues with
+uncertain dequeues are not deliberately released by that failure path.
+Already-submitted commands and backend effects cannot be cancelled reliably:
+ownership TTL recovery is not storage-side dequeue fencing. Delivery remains
+at-least-once, and safe forced handoff with a pending raw dequeue is not promised.
+
+This is internal RedisQues ordering, not automatic shutdown ordering for all
+co-deployed verticles during `vertx.close()`.
 
 Redisques API for Vert.x - Eventbus
 
@@ -345,19 +381,35 @@ Response Data
 
 #### stop
 
+Stops the local queue owner and replies after the same lifecycle used by
+`RedisQues.shutdown(...)`. The payload is optional; without it the configured
+`shutdownTimeoutMs` is used. Malformed or unsupported timeouts return `error`
+without starting shutdown.
+
 Request Data
 ```
 {
-    "operation": "stop"
+    "operation": "stop",
+    "payload": {
+        "shutdownTimeoutMs": 30000
+    }
 }
 ```
 
 Response Data
 ```
 {
-    "status": "ok" / "error"
+    "status": "ok" / "error",
+    "message": "Failure or timeout details (present on error)"
 }
 ```
+
+Use `RedisquesAPI.buildStopOperation(timeoutMs)` to build the request. Request
+callers must inspect the reply's `status`; an event-bus response with `error` is
+not a successful shutdown. Set the event-bus send timeout to cover the lifecycle
+budget and transport overhead. A later stop request does not shorten a budget
+already established by another caller. Fire-and-forget `send` remains supported,
+but cannot report completion to its caller.
 
 #### monitor
 

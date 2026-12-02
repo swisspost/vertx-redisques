@@ -19,14 +19,15 @@ import org.swisspush.redisques.util.QueueConfigurationProvider;
 import org.swisspush.redisques.util.QueueStatisticsCollector;
 import org.swisspush.redisques.util.RedisquesConfiguration;
 import org.swisspush.redisques.util.RedisquesConfigurationProvider;
+import org.swisspush.redisques.util.ShutdownDeadline;
 
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -46,14 +47,16 @@ public class QueueOwnerShutdownTest {
     private QueueStatisticsCollector statisticsCollector;
     private QueueRegistryService registry;
     private Promise<Response> heldDequeue;
-    private Promise<Response> heldRelease;
-    private Promise<Response> heldOwnerGet;
+    private Promise<Boolean> heldRelease;
+    private Promise<Response> heldRegistrationRefresh;
+    private final AtomicReference<BooleanSupplier> heartbeatBatchAdmission = new AtomicReference<>();
     private final AtomicReference<Message<JsonObject>> processorRequest = new AtomicReference<>();
     private final AtomicInteger processorDispatchCount = new AtomicInteger();
     private final AtomicBoolean processorReplySent = new AtomicBoolean();
     private final CountDownLatch processorRequestReceived = new CountDownLatch(1);
     private final CountDownLatch dequeueStarted = new CountDownLatch(1);
     private final CountDownLatch deleteStarted = new CountDownLatch(1);
+    private final AtomicInteger deniedDequeueSubmissions = new AtomicInteger();
     private volatile long queueLengthAfterDequeue;
 
     @Before
@@ -73,6 +76,7 @@ public class QueueOwnerShutdownTest {
         when(configuration.getRedisPrefix()).thenReturn("");
         when(configuration.getRefreshPeriod()).thenReturn(2);
         when(configuration.getConsumerLockMultiplier()).thenReturn(2);
+        when(configuration.getShutdownTimeoutMs()).thenReturn(240_000);
         when(configuration.getMetricRefreshPeriod()).thenReturn(0);
         when(configuration.getProcessorAddress()).thenReturn(PROCESSOR_ADDRESS);
         when(configuration.getProcessorTimeout()).thenReturn(10_000);
@@ -83,8 +87,10 @@ public class QueueOwnerShutdownTest {
         when(configuration.getCheckQueueRequestsQuotaAcquireRetryTimeMs()).thenReturn(1);
 
         Response consumerResponse = response(CONSUMER_ID);
-        when(redisService.batch(anyList())).thenReturn(
-                Future.succeededFuture(Arrays.asList(null, consumerResponse)));
+        when(redisService.batch(anyList(), any(BooleanSupplier.class))).thenAnswer(invocation -> {
+            heartbeatBatchAdmission.set(invocation.getArgument(1));
+            return Future.succeededFuture(Arrays.asList(null, consumerResponse));
+        });
         KeyspaceHelper keyspaceHelper = new KeyspaceHelper(configuration, CONSUMER_ID);
         MessageConsumerManager consumerManager = new MessageConsumerManager(vertx);
         onContext(() -> registry = new QueueRegistryService(vertx, redisService, configurationProvider,
@@ -110,14 +116,22 @@ public class QueueOwnerShutdownTest {
         assertNull("processor consumer registration failed", processorRegistrationFailure.get());
         Response oneResponse = response("1");
         Response payloadResponse = response("payload");
-        when(redisService.expire(anyString(), anyString())).thenReturn(Future.succeededFuture(oneResponse));
+        when(redisService.refreshOwnershipAndGet(anyString(), eq(CONSUMER_ID), anyLong(), any()))
+                .thenReturn(Future.succeededFuture(consumerResponse));
+        when(redisService.renewOwnership(anyString(), eq(CONSUMER_ID), anyLong()))
+                .thenReturn(Future.succeededFuture(true));
+        when(redisService.releaseOwnership(anyString(), eq(CONSUMER_ID)))
+                .thenReturn(Future.succeededFuture(true));
         when(redisService.get(anyString())).thenReturn(Future.succeededFuture(consumerResponse));
-        when(redisService.del(anyList())).thenReturn(Future.succeededFuture(oneResponse));
         when(redisService.hexists(anyString(), anyString())).thenReturn(Future.succeededFuture());
         when(redisService.zadd(anyString(), anyString(), anyString())).thenReturn(Future.succeededFuture(oneResponse));
         when(redisService.lindex(eq(QUEUE_KEY), eq("0"))).thenReturn(Future.succeededFuture(payloadResponse));
         heldDequeue = Promise.promise();
-        when(redisService.lpop(anyList())).thenAnswer(invocation -> {
+        when(redisService.lpop(anyList(), any())).thenAnswer(invocation -> {
+            if (!((java.util.function.BooleanSupplier) invocation.getArgument(1)).getAsBoolean()) {
+                deniedDequeueSubmissions.incrementAndGet();
+                return Future.failedFuture("LPOP submission denied by test fixture");
+            }
             dequeueStarted.countDown();
             return heldDequeue.future();
         });
@@ -142,10 +156,10 @@ public class QueueOwnerShutdownTest {
                         heldDequeue.tryComplete();
                     }
                     if (heldRelease != null) {
-                        heldRelease.tryComplete(response("1"));
+                        heldRelease.tryComplete(true);
                     }
-                    if (heldOwnerGet != null) {
-                        heldOwnerGet.tryComplete(response(CONSUMER_ID));
+                    if (heldRegistrationRefresh != null) {
+                        heldRegistrationRefresh.tryComplete(response(CONSUMER_ID));
                     }
                 });
             }
@@ -165,8 +179,8 @@ public class QueueOwnerShutdownTest {
         assertSame("concurrent stop calls must share their future", stop, stopAgain());
 
         assertShutdownStillOwnsInFlightQueue(stop);
-        verify(redisService, never()).del(anyList());
-        verify(redisService, never()).lpop(anyList());
+        verifyNoOwnershipRelease();
+        verify(redisService, never()).lpop(anyList(), any());
         verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
 
         onContext(this::replyToProcessorIfNeeded);
@@ -177,7 +191,7 @@ public class QueueOwnerShutdownTest {
         assertTrue("shutdown should succeed after the in-flight item drains", stop.succeeded());
         assertFalse("queue ownership should be released after draining",
                 registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
-        verify(redisService, times(1)).del(Collections.singletonList("{consumers}:" + QUEUE));
+        verifyOwnershipReleaseOnce();
         verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
     }
 
@@ -195,10 +209,10 @@ public class QueueOwnerShutdownTest {
         awaitFuture(stop, "shutdown after failed processor reply");
 
         assertTrue("shutdown should release ownership after the failed attempt settles", stop.succeeded());
-        verify(redisService, never()).lpop(anyList());
+        verify(redisService, never()).lpop(anyList(), any());
         verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
         assertEquals("failed work must not be retried after shutdown starts", 1, processorDispatchCount.get());
-        verify(redisService, times(1)).del(Collections.singletonList("{consumers}:" + QUEUE));
+        verifyOwnershipReleaseOnce();
     }
 
     @Test
@@ -224,16 +238,122 @@ public class QueueOwnerShutdownTest {
         assertTrue("dequeue failure must fail shutdown", stop.failed());
         assertTrue("ownership must remain when dequeue outcome is uncertain",
                 registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
-        verify(redisService, never()).del(anyList());
+        verifyNoOwnershipRelease();
         verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
+    }
+
+    @Test
+    public void replyAfterDeadlineCannotSubmitLpopOrReleaseOwnership() throws Exception {
+        Future<Void> stop = startStopAndWaitForEventLoopBarrier(new ShutdownDeadline(vertx, 150));
+        awaitFuture(stop, "shutdown deadline while processor reply is held");
+
+        assertTrue("shutdown must report its deadline", stop.failed());
+        assertTrue(stop.cause() instanceof ShutdownDeadline.ShutdownTimeoutException);
+        assertTrue("timeout diagnostics should identify unresolved work",
+                stop.cause().getMessage().contains(QUEUE));
+        onContext(this::replyToProcessorIfNeeded);
+        eventLoopBarrier();
+
+        assertEquals("late processor success must be denied before LPOP submission", 1,
+                deniedDequeueSubmissions.get());
+        assertEquals("no dequeue request may be accepted after the deadline", 1L, dequeueStarted.getCount());
+        verifyNoOwnershipRelease();
+        assertTrue("unresolved queue remains tracked", registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
+    }
+
+    @Test
+    public void heldLpopDeadlineFailsAndLateDequeueDoesNotReleaseOwnership() throws Exception {
+        onContext(this::replyToProcessorIfNeeded);
+        await(dequeueStarted, "held LPOP before shutdown deadline");
+        Future<Void> stop = startStopAndWaitForEventLoopBarrier(new ShutdownDeadline(vertx, 150));
+        awaitFuture(stop, "shutdown deadline while LPOP is held");
+
+        assertTrue(stop.failed());
+        assertTrue(stop.cause() instanceof ShutdownDeadline.ShutdownTimeoutException);
+        verifyNoOwnershipRelease();
+        onContext(() -> heldDequeue.complete());
+        eventLoopBarrier();
+        verifyNoOwnershipRelease();
+        assertTrue("late LPOP completion cannot remove local ownership",
+                registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
+    }
+
+    @Test
+    public void lateSameQueueAcquisitionCannotReleaseOwnershipWithUncertainLpop() throws Exception {
+        onContext(this::replyToProcessorIfNeeded);
+        await(dequeueStarted, "held LPOP before late same-queue acquisition");
+
+        Promise<Boolean> lateAcquisition = Promise.promise();
+        CountDownLatch acquisitionStarted = new CountDownLatch(1);
+        when(redisService.setNxPx(eq("{consumers}:" + QUEUE), eq(CONSUMER_ID), eq(true), anyLong()))
+                .thenAnswer(invocation -> {
+                    acquisitionStarted.countDown();
+                    return lateAcquisition.future();
+                });
+        onContext(() -> registry.registerQueue(QUEUE));
+        await(acquisitionStarted, "same-queue acquisition before shutdown deadline");
+
+        Future<Void> stop = startStopAndWaitForEventLoopBarrier(new ShutdownDeadline(vertx, 150));
+        awaitFuture(stop, "shutdown deadline while same-queue acquisition and LPOP are held");
+
+        assertTrue(stop.failed());
+        assertTrue(stop.cause() instanceof ShutdownDeadline.ShutdownTimeoutException);
+        onContext(() -> lateAcquisition.complete(true));
+        eventLoopBarrier();
+
+        assertFalse("late acquisition must not settle the original uncertain LPOP", heldDequeue.future().isComplete());
+        assertTrue("the uncertain queue remains tracked", registry.getQueueConsumerRunner().getUnresolvedQueueNames().contains(QUEUE));
+        verify(redisService, times(1)).lpop(anyList(), any());
+        verifyNoOwnershipRelease();
+    }
+
+    @Test
+    public void heartbeatBatchAdmissionClosesWhenRegistryStopExpires() throws Exception {
+        heartbeatBatchAdmission.set(null);
+        AtomicReference<Future<Void>> heartbeat = new AtomicReference<>();
+        onContext(() -> heartbeat.set(registry.updateConsumerIdAndRemoveExpired(CONSUMER_ID, 4_000)));
+
+        BooleanSupplier admission = heartbeatBatchAdmission.get();
+        assertNotNull("heartbeat batch must receive the registry admission guard", admission);
+        assertTrue(heartbeat.get().succeeded());
+
+        Future<Void> stop = startStopAndWaitForEventLoopBarrier(new ShutdownDeadline(vertx, 150));
+        awaitFuture(stop, "registry stop deadline while processor reply is held");
+
+        assertTrue(stop.failed());
+        assertFalse("heartbeat batches must be denied after registry deadline expiry", admission.getAsBoolean());
+    }
+
+    @Test
+    public void heldConditionalReleaseTimesOutAndLateResultCannotChangeShutdownResult() throws Exception {
+        prepareQueueForStop();
+        heldRelease = Promise.promise();
+        when(redisService.releaseOwnership(anyString(), eq(CONSUMER_ID))).thenAnswer(invocation -> {
+            deleteStarted.countDown();
+            return heldRelease.future();
+        });
+
+        Future<Void> stop = startStopAndWaitForEventLoopBarrier(new ShutdownDeadline(vertx, 150));
+        await(deleteStarted, "conditional ownership release before deadline");
+        awaitFuture(stop, "shutdown deadline while conditional release is held");
+
+        assertTrue(stop.failed());
+        assertTrue(stop.cause() instanceof ShutdownDeadline.ShutdownTimeoutException);
+        assertTrue("ownership remains locally tracked until original release result arrives",
+                registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
+        verifyOwnershipReleaseOnce();
+
+        onContext(() -> heldRelease.complete(true));
+        eventLoopBarrier();
+        assertTrue("late cleanup cannot turn timeout into success", stop.failed());
+        verifyOwnershipReleaseOnce();
     }
 
     @Test
     public void stopWaitsForHeldOwnershipDeleteAndRepeatedCallsShareOneRelease() throws Exception {
         prepareQueueForStop();
         heldRelease = Promise.promise();
-        Response deleteResponse = response("1");
-        when(redisService.del(anyList())).thenAnswer(invocation -> {
+        when(redisService.releaseOwnership(anyString(), eq(CONSUMER_ID))).thenAnswer(invocation -> {
             deleteStarted.countDown();
             return heldRelease.future();
         });
@@ -244,12 +364,12 @@ public class QueueOwnerShutdownTest {
         assertTrue("ownership must remain tracked until delete succeeds",
                 registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
         assertSame("repeated stop must return the cached future", stop, stopAgain());
-        verify(redisService, times(1)).del(Collections.singletonList("{consumers}:" + QUEUE));
+        verifyOwnershipReleaseOnce();
 
-        onContext(() -> heldRelease.complete(deleteResponse));
+        onContext(() -> heldRelease.complete(true));
         awaitFuture(stop, "held ownership delete completion");
         assertTrue("shutdown should succeed after delete settles", stop.succeeded());
-        verify(redisService, times(1)).del(Collections.singletonList("{consumers}:" + QUEUE));
+        verifyOwnershipReleaseOnce();
         assertFalse(registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
     }
 
@@ -257,7 +377,7 @@ public class QueueOwnerShutdownTest {
     public void failedOwnershipDeleteFailsStopAndRetainsLocalOwnership() throws Exception {
         prepareQueueForStop();
         heldRelease = Promise.promise();
-        when(redisService.del(anyList())).thenAnswer(invocation -> {
+        when(redisService.releaseOwnership(anyString(), eq(CONSUMER_ID))).thenAnswer(invocation -> {
             deleteStarted.countDown();
             return heldRelease.future();
         });
@@ -270,36 +390,40 @@ public class QueueOwnerShutdownTest {
         assertTrue("delete failure must fail shutdown", stop.failed());
         assertTrue("local ownership must remain tracked after failed release",
                 registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
-        verify(redisService, times(1)).del(Collections.singletonList("{consumers}:" + QUEUE));
+        verifyOwnershipReleaseOnce();
     }
 
     @Test
-    public void idleReleaseAbandonsHeldOwnerGetWhenStopBegins() throws Exception {
+    public void idleReleaseAbandonsPendingAcquisitionWhenStopBegins() throws Exception {
         prepareQueueForStop();
-        heldOwnerGet = Promise.promise();
-        CountDownLatch ownerGetStarted = new CountDownLatch(1);
-        AtomicInteger ownerGetCalls = new AtomicInteger();
+        heldRegistrationRefresh = Promise.promise();
+        CountDownLatch registrationRefreshStarted = new CountDownLatch(1);
         Response ownerResponse = response(CONSUMER_ID);
-        when(redisService.get(anyString())).thenAnswer(invocation -> {
-            if (ownerGetCalls.getAndIncrement() == 0) {
-                ownerGetStarted.countDown();
-                return heldOwnerGet.future();
+        AtomicInteger refreshCalls = new AtomicInteger();
+        when(redisService.refreshOwnershipAndGet(anyString(), eq(CONSUMER_ID), anyLong(), any())).thenAnswer(invocation -> {
+            if (refreshCalls.getAndIncrement() == 0) {
+                registrationRefreshStarted.countDown();
+                return heldRegistrationRefresh.future();
             }
             return Future.succeededFuture(ownerResponse);
         });
 
+        AtomicReference<Future<Void>> acquisition = new AtomicReference<>();
+        onContext(() -> acquisition.set(registry.getQueueConsumerRunner().consume(QUEUE)));
+        await(registrationRefreshStarted, "preexisting queue acquisition");
         Future<Void> idleRelease = startIdleUnregistration();
-        await(ownerGetStarted, "idle cleanup owner GET");
         Future<Void> stop = startStopAndWaitForEventLoopBarrier();
-        assertFalse("stop must wait for the already-started idle cleanup", stop.isComplete());
-        verify(redisService, never()).del(anyList());
+        assertFalse("stop must wait for the accepted acquisition and idle cleanup", stop.isComplete());
+        verifyNoOwnershipRelease();
 
-        onContext(() -> heldOwnerGet.complete(ownerResponse));
-        awaitFuture(idleRelease, "idle cleanup abandoning its pre-commit GET");
+        onContext(() -> heldRegistrationRefresh.complete(ownerResponse));
+        awaitFuture(acquisition.get(), "preexisting acquisition observes shutdown");
+        awaitFuture(idleRelease, "idle cleanup abandons before release commit");
         awaitFuture(stop, "shutdown release after idle cleanup abandons");
 
         assertTrue("shutdown should release ownership after the idle cleanup yields", stop.succeeded());
-        verify(redisService, times(1)).del(Collections.singletonList("{consumers}:" + QUEUE));
+        verifyOwnershipReleaseOnce();
+        verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
         assertFalse(registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
     }
 
@@ -307,7 +431,7 @@ public class QueueOwnerShutdownTest {
     public void idleReleaseHeldDeleteBlocksLocalConsumeAndStopWaitsWithoutDeletingTwice() throws Exception {
         prepareQueueForStop();
         heldRelease = Promise.promise();
-        when(redisService.del(anyList())).thenAnswer(invocation -> {
+        when(redisService.releaseOwnership(anyString(), eq(CONSUMER_ID))).thenAnswer(invocation -> {
             deleteStarted.countDown();
             return heldRelease.future();
         });
@@ -323,16 +447,16 @@ public class QueueOwnerShutdownTest {
 
         Future<Void> stop = startStopAndWaitForEventLoopBarrier();
         assertFalse("stop must wait for the original committed delete", stop.isComplete());
-        verify(redisService, times(1)).del(Collections.singletonList("{consumers}:" + QUEUE));
+        verifyOwnershipReleaseOnce();
         assertTrue("ownership remains local while the committed delete is pending",
                 registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
 
-        onContext(() -> heldRelease.complete(response("1")));
+        onContext(() -> heldRelease.complete(true));
         awaitFuture(idleRelease, "original idle delete completion");
         awaitFuture(stop, "stop after original idle delete completion");
 
         assertTrue("stop should complete after the original delete settles", stop.succeeded());
-        verify(redisService, times(1)).del(Collections.singletonList("{consumers}:" + QUEUE));
+        verifyOwnershipReleaseOnce();
         assertFalse(registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
     }
 
@@ -344,7 +468,7 @@ public class QueueOwnerShutdownTest {
 
         Future<Void> stop = startStopAndWaitForEventLoopBarrier();
         assertShutdownStillOwnsInFlightQueue(stop);
-        verify(redisService, never()).del(anyList());
+        verifyNoOwnershipRelease();
 
         onContext(() -> heldDequeue.complete());
         awaitFuture(stop, "shutdown after dequeue completes");
@@ -353,10 +477,50 @@ public class QueueOwnerShutdownTest {
 
         assertFalse("queue ownership should be released after draining",
                 registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
-        verify(redisService, times(1)).del(Collections.singletonList("{consumers}:" + QUEUE));
+        verifyOwnershipReleaseOnce();
         verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
         verify(redisService, never()).llen(QUEUE_KEY);
         assertEquals("backlog must not be dispatched after shutdown starts", 1, processorDispatchCount.get());
+    }
+
+    @Test
+    public void stopWaitsForAcceptedPreparationReadAndDoesNotDispatchItsLateResult() throws Exception {
+        prepareQueueForStop();
+        assertEquals(QueueState.READY, registry.getQueueConsumerRunner().getMyQueues().get(QUEUE).getState());
+
+        Promise<Response> heldPreparationRead = Promise.promise();
+        CountDownLatch preparationReadStarted = new CountDownLatch(1);
+        when(redisService.lindex(QUEUE_KEY, "0")).thenAnswer(invocation -> {
+            preparationReadStarted.countDown();
+            return heldPreparationRead.future();
+        });
+        AtomicReference<Future<Void>> preparation = new AtomicReference<>();
+        try {
+            onContext(() -> preparation.set(registry.getQueueConsumerRunner().consume(QUEUE)));
+            await(preparationReadStarted, "accepted preparation read");
+
+            Future<Void> stop = startStopAndWaitForEventLoopBarrier();
+            assertFalse("stop must await the accepted preparation read", stop.isComplete());
+            assertTrue("queue ownership remains while preparation is pending",
+                    registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
+            verifyNoOwnershipRelease();
+
+            onContext(() -> heldPreparationRead.complete(response("late payload")));
+            eventLoopBarrier();
+            awaitFuture(preparation.get(), "preparation read settled during shutdown");
+            awaitFuture(stop, "shutdown after accepted preparation read settles");
+
+            assertTrue("shutdown should release ownership after preparation settles", stop.succeeded());
+            assertEquals("the late preparation result must not dispatch another processor request",
+                    1, processorDispatchCount.get());
+            verify(redisService, times(2)).lindex(QUEUE_KEY, "0");
+            verifyOwnershipReleaseOnce();
+            assertFalse(registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
+        } finally {
+            if (!heldPreparationRead.future().isComplete()) {
+                onContext(() -> heldPreparationRead.tryComplete(response("late payload")));
+            }
+        }
     }
 
     private void assertShutdownStillOwnsInFlightQueue(Future<Void> stop) {
@@ -365,16 +529,30 @@ public class QueueOwnerShutdownTest {
                 registry.getQueueConsumerRunner().getMyQueues().containsKey(QUEUE));
     }
 
+    private void verifyNoOwnershipRelease() {
+        verify(redisService, never()).releaseOwnership(anyString(), anyString());
+        verify(redisService, never()).del(anyList());
+    }
+
+    private void verifyOwnershipReleaseOnce() {
+        verify(redisService, times(1)).releaseOwnership(eq("{consumers}:" + QUEUE), eq(CONSUMER_ID));
+        verify(redisService, never()).del(anyList());
+    }
+
     /**
      * Invoke stop on the queue owner's Vert.x context, then queue a worker-pool sentinel and an
      * event-loop turn. The single worker ensures any blocking task stop already submitted has run
      * before the sentinel; the checkpoint does not depend on entering the Redis release path.
      */
     private Future<Void> startStopAndWaitForEventLoopBarrier() throws Exception {
+        return startStopAndWaitForEventLoopBarrier(null);
+    }
+
+    private Future<Void> startStopAndWaitForEventLoopBarrier(ShutdownDeadline deadline) throws Exception {
         AtomicReference<Future<Void>> stop = new AtomicReference<>();
         CountDownLatch barrier = new CountDownLatch(1);
         ownerContext.runOnContext(ignored -> {
-            stop.set(registry.stop());
+            stop.set(deadline == null ? registry.stop() : registry.stop(deadline));
             vertx.executeBlocking(() -> null, true, result ->
                     ownerContext.runOnContext(event -> barrier.countDown()));
         });
@@ -420,10 +598,10 @@ public class QueueOwnerShutdownTest {
         awaitFuture(stop, "shutdown after malformed processor reply");
 
         assertTrue("malformed reply is a settled failed attempt, not a drain hang", stop.succeeded());
-        verify(redisService, never()).lpop(anyList());
+        verify(redisService, never()).lpop(anyList(), any());
         verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
         assertEquals("malformed reply must not be retried after shutdown starts", 1, processorDispatchCount.get());
-        verify(redisService, times(1)).del(Collections.singletonList("{consumers}:" + QUEUE));
+        verifyOwnershipReleaseOnce();
     }
 
     private void onContext(Runnable task) throws Exception {
