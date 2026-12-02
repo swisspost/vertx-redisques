@@ -1,6 +1,5 @@
 package org.swisspush.redisques;
 
-import io.vertx.core.CompositeFuture;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -44,24 +43,24 @@ public class MaxWaitingHandlersTest {
                 .addConnectionString("redis://localhost:6379");
 
         Redis.createClient(rule.vertx(), options)
-                .connect(create -> {
+                .connect().onComplete(create -> {
                     should.assertTrue(create.succeeded());
 
                     final RedisConnection redis = create.result();
                     final RedisAPI redisApi = RedisAPI.api(redis);
 
                     AtomicInteger cnt = new AtomicInteger();
-                    List<Future> futures = new ArrayList<>();
+                    List<Future<?>> futures = new ArrayList<>();
                     IntStream.range(0, 100).forEach(i -> {
                         Promise<Response> p = Promise.promise();
-                        vertx.setTimer(1, timerId -> redisApi.set(Arrays.asList("foo", "bar"), p));
+                        vertx.setTimer(1, timerId -> redisApi.set(Arrays.asList("foo", "bar")).onComplete(p));
                         futures.add(p.future().map(res -> {
                             log.info("SUCCESS {}", cnt.incrementAndGet());
                             return null;
                         }));
                     });
 
-                    CompositeFuture.all(futures)
+                    Future.all(futures)
                             .onFailure(f -> {
                                 should.assertEquals("Redis waiting queue is full", f.getMessage());
                                 test.complete();
@@ -84,24 +83,24 @@ public class MaxWaitingHandlersTest {
                 .addConnectionString("redis://localhost:6379");
 
         Redis.createClient(rule.vertx(), options)
-                .connect(create -> {
+                .connect().onComplete(create -> {
                     should.assertTrue(create.succeeded());
 
                     final RedisConnection redis = create.result();
                     final RedisAPI redisApi = RedisAPI.api(redis);
 
                     AtomicInteger cnt = new AtomicInteger();
-                    List<Future> futures = new ArrayList<>();
+                    List<Future<?>> futures = new ArrayList<>();
                     IntStream.range(0, 100).forEach(i -> {
                         Promise<Response> p = Promise.promise();
-                        vertx.setTimer(1, timerId -> redisApi.set(Arrays.asList("foo", "bar"), p));
+                        vertx.setTimer(1, timerId -> redisApi.set(Arrays.asList("foo", "bar")).onComplete(p));
                         futures.add(p.future().map(res -> {
                             log.info("SUCCESS {}", cnt.incrementAndGet());
                             return null;
                         }));
                     });
 
-                    CompositeFuture.all(futures)
+                    Future.all(futures)
                             .onFailure(f -> {
                                 should.fail("Should not fail!");
                                 test.complete();

@@ -1,7 +1,6 @@
 package org.swisspush.redisques.queue;
 
 import io.vertx.core.AsyncResult;
-import io.vertx.core.CompositeFuture;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
@@ -572,7 +571,7 @@ public class QueueRegistryService {
     private Future<Void> unregisterRedisQueueConsumers(UnregisterConsumerType type) {
         final Promise<Void> result = Promise.promise();
         log.debug("RedisQues unregister Redis queue consumers. type={}", type);
-        final List<Future> futureList = new ArrayList<>(queueConsumerRunner.getMyQueues().size());
+        final List<Future<Void>> futureList = new ArrayList<>(queueConsumerRunner.getMyQueues().size());
         for (final Map.Entry<String, QueueProcessingState> entry : queueConsumerRunner.getMyQueues().entrySet()) {
             final String queueName = entry.getKey();
             final QueueProcessingState state = entry.getValue();
@@ -602,7 +601,7 @@ public class QueueRegistryService {
                     log.error("Unsupported UnregisterConsumerType: {}", type);
             }
         }
-        CompositeFuture.all(futureList).onComplete(ev -> {
+        Future.all(futureList).onComplete(ev -> {
             if (ev.failed()) log.warn("TODO error handling", exceptionFactory.newException(ev.cause()));
             result.complete();
         });

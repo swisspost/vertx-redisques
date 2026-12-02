@@ -1,10 +1,7 @@
 package org.swisspush.redisques.handler;
 
 import io.netty.util.internal.StringUtil;
-import io.vertx.core.AsyncResult;
 import io.vertx.core.Future;
-import io.vertx.core.Handler;
-import io.vertx.core.json.JsonObject;
 import io.vertx.ext.auth.authentication.AuthenticationProvider;
 import io.vertx.ext.auth.authentication.Credentials;
 import io.vertx.ext.auth.authentication.UsernamePasswordCredentials;
@@ -51,28 +48,21 @@ public class RedisquesConfigurationAuthentication implements AuthenticationProvi
     }
 
     @Override
-    public void authenticate(JsonObject authInfo, Handler<AsyncResult<io.vertx.ext.auth.User>> resultHandler) {
-        authenticate(new UsernamePasswordCredentials(authInfo), resultHandler);
-    }
-
-    @Override
-    public void authenticate(Credentials credentials, Handler<AsyncResult<io.vertx.ext.auth.User>> resultHandler) {
+    public Future<io.vertx.ext.auth.User> authenticate(Credentials credentials) {
         try {
             UsernamePasswordCredentials authInfo = (UsernamePasswordCredentials) credentials;
             authInfo.checkValid(null);
 
-            if(user == null) {
-                resultHandler.handle(Future.failedFuture(INVALID_CREDENTIALS));
-            } else {
-                if (Objects.equals(user.name, authInfo.getUsername())
-                        && Objects.equals(user.password, authInfo.getPassword())) {
-                    resultHandler.handle(Future.succeededFuture(io.vertx.ext.auth.User.fromName(user.name)));
-                } else {
-                    resultHandler.handle(Future.failedFuture(INVALID_CREDENTIALS));
-                }
+            if (user == null) {
+                return Future.failedFuture(INVALID_CREDENTIALS);
             }
+            if (Objects.equals(user.name, authInfo.getUsername())
+                    && Objects.equals(user.password, authInfo.getPassword())) {
+                return Future.succeededFuture(io.vertx.ext.auth.User.fromName(user.name));
+            }
+            return Future.failedFuture(INVALID_CREDENTIALS);
         } catch (RuntimeException e) {
-            resultHandler.handle(Future.failedFuture(e));
+            return Future.failedFuture(e);
         }
     }
 }

@@ -627,7 +627,7 @@ public class QueueConsumerRunner {
 
             // send the message to the consumer
             DeliveryOptions options = new DeliveryOptions().setSendTimeout(configurationProvider.configuration().getProcessorTimeout());
-            eb.request(processorAddress, message, options, (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+            eb.<JsonObject>request(processorAddress, message, options).onComplete(reply -> {
                 boolean success;
                 String requestMsg = "OK"; // default ok
                 if (reply.succeeded()) {

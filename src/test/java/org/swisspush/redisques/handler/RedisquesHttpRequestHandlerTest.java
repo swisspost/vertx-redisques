@@ -188,7 +188,7 @@ public class RedisquesHttpRequestHandlerTest extends AbstractTestCase {
                 .build();
 
         redisQues.disableMigrationTool();
-        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             keyspaceHelper =  redisQues.getKeyspaceHelper();
             log.info("vert.x Deploy - {} was successful.", redisQues.getClass().getSimpleName());
@@ -201,8 +201,8 @@ public class RedisquesHttpRequestHandlerTest extends AbstractTestCase {
 
     @After
     public void tearDown(TestContext context) {
-        testVertx.undeploy(deploymentId, context.asyncAssertSuccess(Void -> {
-            testVertx.close(context.asyncAssertSuccess());
+        testVertx.undeploy(deploymentId).onComplete(context.asyncAssertSuccess(Void -> {
+            testVertx.close().onComplete(context.asyncAssertSuccess());
             context.async().complete();
         }));
     }
@@ -211,7 +211,7 @@ public class RedisquesHttpRequestHandlerTest extends AbstractTestCase {
         if (handler == null) {
             testVertx.eventBus().request(getRedisquesAddress(), operation);
         } else {
-            testVertx.eventBus().request(getRedisquesAddress(), operation, handler);
+            testVertx.eventBus().<JsonObject>request(getRedisquesAddress(), operation).onComplete(handler);
         }
     }
 
@@ -2117,54 +2117,45 @@ public class RedisquesHttpRequestHandlerTest extends AbstractTestCase {
         Async async = context.async();
         flushAll();
         // Test increasing slowDown Time within 5 seconds
-        eventBusSend(buildEnqueueOperation("slowdown_stat", "item_b_1"), handler -> {
-
-            assertQueueState(context, null, 1, 0,
-                    "slowdown_stat", 1, 1, 8,
-                    null);
-            async.complete();
-        });
+        eventBusSend(buildEnqueueOperation("slowdown_stat", "item_b_1"), handler -> async.complete());
         async.awaitSuccess(10000);
+
+        // blocking HTTP calls must not run on the event loop which also serves the http requests
+        assertQueueState(context, null, 1, 0,
+                "slowdown_stat", 1, 1, 8,
+                null);
     }
 
     @Test(timeout = 15000L)
-    public void getStatisticsBackpressure(TestContext context) {
+    public void getStatisticsBackpressure(TestContext context) throws InterruptedException {
         flushAll();
 
         // Test increasing backPressure Time
         // see the QueueConfiguration for stat_* queues in the @Before section
+        // blocking HTTP calls must not run on the event loop which also serves the http requests
         Async async1 = context.async();
-        eventBusSend(buildEnqueueOperation("stat_c", "item_c_1"), handler -> {
-            testVertx.setTimer(1000, event -> {
-                assertQueueState(context, null, 1, 0,
-                        "stat_c", 1, null, null,
-                        0);
-                async1.complete();
-            });
-        });
-        async1.awaitSuccess();
+        eventBusSend(buildEnqueueOperation("stat_c", "item_c_1"), handler -> async1.complete());
+        async1.awaitSuccess(5000);
+        Thread.sleep(1000);
+        assertQueueState(context, null, 1, 0,
+                "stat_c", 1, null, null,
+                0);
 
         Async async2 = context.async();
-        eventBusSend(buildEnqueueOperation("stat_c", "item_c_2"), h1 -> {
-            testVertx.setTimer(1000, event -> {
-                assertQueueState(context, null, 1, 0,
-                        "stat_c", 2, null, null,
-                        5);
-                async2.complete();
-            });
-        });
-        async2.awaitSuccess();
+        eventBusSend(buildEnqueueOperation("stat_c", "item_c_2"), h1 -> async2.complete());
+        async2.awaitSuccess(5000);
+        Thread.sleep(1000);
+        assertQueueState(context, null, 1, 0,
+                "stat_c", 2, null, null,
+                5);
 
         Async async3 = context.async();
-        eventBusSend(buildEnqueueOperation("stat_c", "item_c_3"), h1 -> {
-            testVertx.setTimer(1000, event -> {
-                assertQueueState(context, null, 1, 0,
-                        "stat_c", 3, null, null,
-                        10);
-                async3.complete();
-            });
-        });
-        async3.awaitSuccess(8000);
+        eventBusSend(buildEnqueueOperation("stat_c", "item_c_3"), h1 -> async3.complete());
+        async3.awaitSuccess(5000);
+        Thread.sleep(1000);
+        assertQueueState(context, null, 1, 0,
+                "stat_c", 3, null, null,
+                10);
     }
 
     @Test
@@ -2286,7 +2277,11 @@ public class RedisquesHttpRequestHandlerTest extends AbstractTestCase {
                 success = false;
                 failureState.append("/queuesSize:" + response.size());
             }
-            if (element != null) {
+            if (element != null && element >= response.size()) {
+                // statistics not (yet) available, keep polling
+                success = false;
+                failureState.append("/missingElement:" + element);
+            } else if (element != null) {
                 // check the queue statistic element at the given position
                 //
                 // check if the queue name at the position is correct
@@ -2331,9 +2326,11 @@ public class RedisquesHttpRequestHandlerTest extends AbstractTestCase {
                     }
                 }
             }
+            if (success) {
+                return;
+            }
             if (System.currentTimeMillis() > maxWaitTime) {
-                context.assertTrue(success, failureState.toString());
-            } else if (success) {
+                context.fail(failureState.toString());
                 return;
             }
             try {

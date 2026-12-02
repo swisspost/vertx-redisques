@@ -293,22 +293,12 @@ public class RedisServiceTest {
     }
 
     private void mockSend(Response... responses) {
-        doAnswer(invocation -> {
-            Handler<AsyncResult<Response>> handler = invocation.getArgument(1);
-
-            int index = mockSendIndex++;
-            handler.handle(Future.succeededFuture(responses[index]));
-
-            return connection;
-        }).when(connection).send(any(Request.class), any(Handler.class));
+        when(connection.send(any(Request.class))).thenAnswer(invocation ->
+                Future.succeededFuture(responses[mockSendIndex++]));
     }
 
     private void mockSendFailure(Throwable failure) {
-        doAnswer(invocation -> {
-            Handler<AsyncResult<Response>> handler = invocation.getArgument(1);
-            handler.handle(Future.failedFuture(failure));
-            return connection;
-        }).when(connection).send(any(Request.class), any(Handler.class));
+        when(connection.send(any(Request.class))).thenReturn(Future.failedFuture(failure));
     }
 
     private Response scanResponse(String cursor, String... keys) {
