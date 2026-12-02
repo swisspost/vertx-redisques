@@ -379,18 +379,21 @@ public class RedisQuesProcessorTest extends AbstractTestCase {
 
         queueProcessor.handler(event -> processorCalled.set(true));
 
+        AtomicBoolean unlocked = new AtomicBoolean(false);
         eventBusSend(buildEnqueueOperation(queue, "hello"), reply -> {
             context.assertEquals(OK, reply.result().body().getString(STATUS));
-            // after at most 5 seconds, the processor-address consumer should not have been called
             context.assertFalse(processorCalled.get(), "QueueProcessor should not have been called after enqueue into a locked queue");
 
-            new Thread(() -> eventBusSend(buildDeleteLockOperation(queue), event -> {
+            eventBusSend(buildDeleteLockOperation(queue), event -> {
                 context.assertEquals(OK, event.result().body().getString(STATUS));
-                sleep(200);
-                context.assertTrue(processorCalled.get(), "QueueProcessor should have been called immediately after queue unlock");
-                async.complete();
-            })).start();
+                unlocked.set(true);
+            });
         });
+
+        // don't block the event loop which has to deliver the notification
+        Awaitility.await().atMost(Duration.ofSeconds(5)).until(unlocked::get, equalTo(true));
+        Awaitility.await().atMost(Duration.ofSeconds(2)).until(processorCalled::get, equalTo(true));
+        async.complete();
     }
 
     private void sleep(int millis) {
