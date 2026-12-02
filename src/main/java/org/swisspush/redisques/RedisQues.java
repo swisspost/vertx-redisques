@@ -55,6 +55,8 @@ public class RedisQues extends AbstractVerticle {
     private QueueStatsService queueStatsService;
     private QueueConfigurationProvider queueConfigurationProvider;
     private MessageConsumer<JsonObject> operationsMessageConsumer;
+    private Future<Void> stopFuture;
+    private Promise<Void> nativeStopPromise;
 
     private final RedisQuesExceptionFactory exceptionFactory;
     private PeriodicSkipScheduler periodicSkipScheduler;
@@ -318,6 +320,21 @@ public class RedisQues extends AbstractVerticle {
 
     @Override
     public void stop(Promise<Void> stopPromise) {
+        Future<Void> sharedStop;
+        boolean startStop = false;
+        synchronized (this) {
+            if (nativeStopPromise == null) {
+                nativeStopPromise = Promise.promise();
+                this.stopFuture = nativeStopPromise.future();
+                startStop = true;
+            }
+            sharedStop = stopFuture;
+        }
+        sharedStop.onComplete(stopPromise);
+        if (!startStop) {
+            return;
+        }
+
         if (redisMonitor != null) {
             redisMonitor.stop();
             redisMonitor = null;
@@ -326,16 +343,26 @@ public class RedisQues extends AbstractVerticle {
         Future<Void> registryStop = queueRegistryService == null
                 ? Future.succeededFuture()
                 : queueRegistryService.stop();
-        Future<Void> consumerStop = consumerManager == null || consumerManager.isClosed()
-                ? Future.succeededFuture()
-                : consumerManager.unregisterAll();
-        Future<Void> configurationStop = Future.succeededFuture();
-        if (configurationProviderAcquired) {
-            configurationProviderAcquired = false;
-            configurationStop = ((DefaultRedisquesConfigurationProvider) configurationProvider).release();
-        }
+        registryStop.onComplete(registryResult -> {
+            Future<Void> consumerStop = consumerManager == null || consumerManager.isClosed()
+                    ? Future.succeededFuture()
+                    : consumerManager.unregisterAll();
+            Future<Void> configurationStop = Future.succeededFuture();
+            if (configurationProviderAcquired) {
+                configurationProviderAcquired = false;
+                configurationStop = ((DefaultRedisquesConfigurationProvider) configurationProvider).release();
+            }
 
-        Future.join(registryStop, consumerStop, configurationStop).<Void>mapEmpty().onComplete(stopPromise);
+            Future.join(consumerStop, configurationStop).onComplete(cleanupResult -> {
+                if (registryResult.failed()) {
+                    nativeStopPromise.tryFail(registryResult.cause());
+                } else if (cleanupResult.failed()) {
+                    nativeStopPromise.tryFail(cleanupResult.cause());
+                } else {
+                    nativeStopPromise.tryComplete();
+                }
+            });
+        });
     }
 
     public QueueStatisticsCollector getQueueStatisticsCollector() {

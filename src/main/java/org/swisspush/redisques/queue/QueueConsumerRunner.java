@@ -33,9 +33,12 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -64,6 +67,15 @@ public class QueueConsumerRunner {
     private MessageConsumer<JsonObject> runningQueueStateConsumer;
     private MessageConsumer<Void> metricsCollectorConsumer;
     private Handler<Void> noQueueMoreItemHandler = null;
+    private final Object lifecycleLock = new Object();
+    private boolean stopping;
+    private int activeConsumes;
+    private Promise<Void> drainPromise;
+    private Throwable drainFailure;
+    private final Set<String> uncertainDequeues = ConcurrentHashMap.newKeySet();
+    private final Set<String> blockedQueues = new HashSet<>();
+    private final Map<String, Integer> activeConsumesByQueue = new HashMap<>();
+    private final Map<String, Promise<Void>> blockedQueueDrains = new HashMap<>();
 
     // The queues this verticle instance is registered as a consumer
     private final Map<String, QueueProcessingState> myQueues = new HashMap<>();
@@ -87,6 +99,9 @@ public class QueueConsumerRunner {
 
         // handles trim request
         trimRequestConsumer = consumerManager.consumer(keyspaceHelper.getTrimRequestKey() + keyspaceHelper.getVerticleUid(), event -> {
+            if (isStopping()) {
+                return;
+            }
             final String queueName = event.body();
             if (queueName == null) {
                 log.warn("Got event bus trim request msg with empty body! uid={}  address={}  replyAddress={}", keyspaceHelper.getVerticleUid(), event.address(), event.replyAddress());
@@ -102,7 +117,9 @@ public class QueueConsumerRunner {
             log.trace("RedisQues consumer: {} queue: {} state: {}", keyspaceHelper.getVerticleUid(), queueName, state);
             if (state != QueueState.CONSUMING) {
                 //not in state consuming, trim now
-                trimQueueItemIfNeeded(queueName);
+                if (beginConsume(queueName)) {
+                    trimQueueItemIfNeeded(queueName).onComplete(result -> finishConsume(queueName, null));
+                }
             } else {
                 log.debug("RedisQues Queue {} is state of consuming, trim will process while consuming", queueName);
             }
@@ -159,10 +176,19 @@ public class QueueConsumerRunner {
     }
 
     public Future<Void> consume(final String queueName) {
+        if (!beginConsume(queueName)) {
+            return Future.succeededFuture();
+        }
         final Promise<Void> promise = Promise.promise();
+        promise.future().onComplete(result -> finishConsume(queueName, result.failed() ? result.cause() : null));
+        final QueueProcessingState initialQueueState = myQueues.get(queueName);
         log.debug("RedisQues Requested to consume queue {}", queueName);
         // Make sure that I am still the registered consumer
         refreshRegistrationAndGet(queueName).onComplete(event1 -> {
+                if (shouldStopDispatching(queueName)) {
+                    promise.complete();
+                    return;
+                }
                 if (event1.failed()) {
                     log.error("Unable to get consumer for queue {}", queueName, event1.cause());
                     promise.complete();
@@ -200,7 +226,11 @@ public class QueueConsumerRunner {
                                     log.warn("RedisQues failed to read queue {}, will retry later", queueName, exceptionFactory.newException(
                                             "readQueue(" + queueName + ") failed", readQueueEvent.cause()));
                                     // reschedule; the state is reset to READY after the retry delay, otherwise the queue would stay CONSUMING forever
-                                    if (isCurrentConsumingState(queueName, consumingState)) {
+                                    if (isStopping()) {
+                                        resetQueueStateToReadyIfCurrent(queueName, consumingState);
+                                        promise.fail(readQueueEvent.cause());
+                                        return;
+                                    } else if (isCurrentConsumingState(queueName, consumingState)) {
                                         rescheduleSendMessageAfterFailure(queueName, consumingState,
                                                 updateQueueFailureCountAndGetRetryInterval(queueName, false),
                                                 "readQueue failed: " + readQueueEvent.cause().getMessage());
@@ -217,7 +247,9 @@ public class QueueConsumerRunner {
                 } else {
                     // Somehow registration changed. Let's renotify.
                     log.trace("Registration for queue {} has changed to {}", queueName, consumer);
-                    myQueues.remove(queueName);
+                    if (initialQueueState != null) {
+                        myQueues.remove(queueName, initialQueueState);
+                    }
                     // This queue is not owned by this instance; removing it from the local dequeue statistics cache.
                     queueStatsService.dequeueStatisticRemoveFromLocal(queueName);
                     notifyConsumer(queueName).onComplete(notifyConsumerEvent -> {
@@ -232,14 +264,137 @@ public class QueueConsumerRunner {
         return promise.future();
     }
 
+    /** Stop accepting dispatch requests and complete when accepted consume operations settle. */
+    public Future<Void> stopAcceptingAndDrain() {
+        Promise<Void> toComplete = null;
+        Throwable failure = null;
+        synchronized (lifecycleLock) {
+            if (drainPromise != null) {
+                return drainPromise.future();
+            }
+            stopping = true;
+            drainPromise = Promise.promise();
+            if (activeConsumes == 0) {
+                toComplete = drainPromise;
+                failure = getDrainFailure();
+            }
+        }
+        completeDrain(toComplete, failure);
+        return drainPromise.future();
+    }
+
+    private boolean beginConsume(String queueName) {
+        synchronized (lifecycleLock) {
+            if (stopping || blockedQueues.contains(queueName)) {
+                return false;
+            }
+            activeConsumes++;
+            activeConsumesByQueue.merge(queueName, 1, Integer::sum);
+            return true;
+        }
+    }
+
+    private void finishConsume(String queueName, Throwable failure) {
+        Promise<Void> toComplete = null;
+        Promise<Void> queueDrain = null;
+        Throwable drainFailureToReport = null;
+        synchronized (lifecycleLock) {
+            if (failure != null && stopping && drainFailure == null) {
+                drainFailure = failure;
+            }
+            activeConsumes--;
+            int queueActive = activeConsumesByQueue.get(queueName) - 1;
+            if (queueActive == 0) {
+                activeConsumesByQueue.remove(queueName);
+                queueDrain = blockedQueueDrains.get(queueName);
+            } else {
+                activeConsumesByQueue.put(queueName, queueActive);
+            }
+            if (stopping && activeConsumes == 0) {
+                toComplete = drainPromise;
+                drainFailureToReport = getDrainFailure();
+            }
+        }
+        if (queueDrain != null) {
+            Throwable queueFailure = uncertainDequeues.contains(queueName)
+                    ? new IllegalStateException("Dequeue outcome is uncertain for queue: " + queueName)
+                    : null;
+            completeDrain(queueDrain, queueFailure);
+        }
+        completeDrain(toComplete, drainFailureToReport);
+    }
+
+    /** Block new work for one queue and wait for its accepted work to settle. */
+    public Future<Void> blockQueueAndDrain(String queueName) {
+        synchronized (lifecycleLock) {
+            blockedQueues.add(queueName);
+            if (uncertainDequeues.contains(queueName)) {
+                return Future.failedFuture("Dequeue outcome is uncertain for queue: " + queueName);
+            }
+            if (activeConsumesByQueue.getOrDefault(queueName, 0) == 0) {
+                return Future.succeededFuture();
+            }
+            return blockedQueueDrains.computeIfAbsent(queueName, ignored -> Promise.promise()).future();
+        }
+    }
+
+    public void allowQueueDispatch(String queueName) {
+        synchronized (lifecycleLock) {
+            blockedQueues.remove(queueName);
+            blockedQueueDrains.remove(queueName);
+        }
+    }
+
+    private Throwable getDrainFailure() {
+        if (drainFailure != null) {
+            return drainFailure;
+        }
+        if (!uncertainDequeues.isEmpty()) {
+            return new IllegalStateException("Dequeue outcome is uncertain for queues: " + uncertainDequeues);
+        }
+        return null;
+    }
+
+    private void completeDrain(Promise<Void> promise, Throwable failure) {
+        if (promise != null) {
+            if (failure == null) {
+                promise.tryComplete();
+            } else {
+                promise.tryFail(failure);
+            }
+        }
+    }
+
+    private boolean isStopping() {
+        synchronized (lifecycleLock) {
+            return stopping;
+        }
+    }
+
+    private boolean shouldStopDispatching(String queueName) {
+        synchronized (lifecycleLock) {
+            return stopping || blockedQueues.contains(queueName);
+        }
+    }
+
     public void setNoMoreItemHandler(Handler<Void> handler){
         noQueueMoreItemHandler = handler;
     }
 
     private Future<Void> readQueue(final String queueName, final QueueProcessingState consumingState) {
         final Promise<Void> promise = Promise.promise();
+        if (shouldStopDispatching(queueName)) {
+            resetQueueStateToReadyIfCurrent(queueName, consumingState);
+            promise.complete();
+            return promise.future();
+        }
         log.trace("RedisQues read queue: {}", queueName);
         isQueueLocked(queueName).onComplete(lockAnswer -> {
+            if (shouldStopDispatching(queueName)) {
+                resetQueueStateToReadyIfCurrent(queueName, consumingState);
+                promise.complete();
+                return;
+            }
             if (lockAnswer.failed()) {
                 promise.fail(exceptionFactory.newRuntimeException("failed to check lock for queue: " + queueName, lockAnswer.cause()));
                 return;
@@ -297,13 +452,19 @@ public class QueueConsumerRunner {
                 redisService.lpop(List.of(queueKey, String.valueOf(messageSize))).onComplete(jsonAnswer -> {
                     if (jsonAnswer.failed()) {
                         log.error("Failed to pop from queue '{}'", queueName, jsonAnswer.cause());
+                        uncertainDequeues.add(queueName);
                         promise.fail(jsonAnswer.cause());
                         return;
                     }
+                    uncertainDequeues.remove(queueName);
 
                     metrics.dequeueCounterIncrement();
                     log.debug("RedisQues Message removed, queue {} is ready again", queueName);
-                    setMyQueuesState(queueName, QueueState.READY);
+                    setMyQueuesStateIfCurrent(queueName, consumingState, QueueState.READY);
+                    if (shouldStopDispatching(queueName)) {
+                        promise.complete();
+                        return;
+                    }
 
                     Handler<Void> nextMsgHandler = event -> {
                         // Issue notification to consume next message if any
@@ -311,15 +472,19 @@ public class QueueConsumerRunner {
                         redisService.llen(queueKey).onComplete(answer1 -> {
                             if (answer1.succeeded() && answer1.result() != null) {
                                 if (answer1.result().toLong() > 0L) {
-                                    notifyConsumer(queueName).onComplete(event1 -> {
-                                        if (event1.failed())
-                                            log.warn("TODO error handling", exceptionFactory.newException(
-                                                    "notifyConsumer(" + queueName + ") failed", event1.cause()));
+                                    if (shouldStopDispatching(queueName)) {
                                         promise.complete();
-                                    });
+                                    } else {
+                                        notifyConsumer(queueName).onComplete(event1 -> {
+                                            if (event1.failed())
+                                                log.warn("TODO error handling", exceptionFactory.newException(
+                                                        "notifyConsumer(" + queueName + ") failed", event1.cause()));
+                                            promise.complete();
+                                        });
+                                    }
                                 } else {
                                     // Notify that we are stopped in case it was the last active consumer
-                                    if (noQueueMoreItemHandler != null) {
+                                    if (!shouldStopDispatching(queueName) && noQueueMoreItemHandler != null) {
                                         noQueueMoreItemHandler.handle(null);
                                     }
                                     promise.complete();
@@ -343,6 +508,12 @@ public class QueueConsumerRunner {
                 // Failed. Message will be kept in queue and retried later
                 log.debug("RedisQues Processing failed for queue {}", queueName);
 
+                if (shouldStopDispatching(queueName)) {
+                    resetQueueStateToReadyIfCurrent(queueName, consumingState);
+                    promise.complete();
+                    return;
+                }
+
                 redisService.llen(queueKey).onComplete(answer1 -> {
                     if (answer1.succeeded() && answer1.result() != null) {
                         myQueues.computeIfPresent(queueName, (s, queueProcessingState) -> {
@@ -357,7 +528,11 @@ public class QueueConsumerRunner {
                     }
                     // reschedule
                     log.trace("RedisQues will re-send the message to queue '{}' in {} seconds", queueName, retryInterval);
-                    rescheduleSendMessageAfterFailure(queueName, consumingState, retryInterval, processResult.getValue());
+                    if (shouldStopDispatching(queueName)) {
+                        resetQueueStateToReadyIfCurrent(queueName, consumingState);
+                    } else {
+                        rescheduleSendMessageAfterFailure(queueName, consumingState, retryInterval, processResult.getValue());
+                    }
                     promise.complete();
                 });
             }
@@ -390,7 +565,17 @@ public class QueueConsumerRunner {
         final String queueKey = keyspaceHelper.getQueuesPrefix() + queueName;
 
         Handler<Void> nextMsgsHandler = event -> {
+            if (shouldStopDispatching(queueName)) {
+                resetQueueStateToReadyIfCurrent(queueName, consumingState);
+                promise.complete();
+                return;
+            }
             redisService.lrange(queueKey, "0", String.valueOf(maximumItemInBatchDispatch - 1)).onComplete(answer -> {
+                if (shouldStopDispatching(queueName)) {
+                    resetQueueStateToReadyIfCurrent(queueName, consumingState);
+                    promise.complete();
+                    return;
+                }
                 if (answer.failed()) {
                     log.error("Failed to peek items of queue '{}'", queueName, answer.cause());
                     promise.fail(answer.cause());
@@ -459,6 +644,11 @@ public class QueueConsumerRunner {
             } else {
                 // check do we have enough items in the queue for minimum batch request
                 redisService.llen(queueKey).onComplete(answer1 -> {
+                    if (shouldStopDispatching(queueName)) {
+                        resetQueueStateToReadyIfCurrent(queueName, consumingState);
+                        promise.complete();
+                        return;
+                    }
                     if (answer1.succeeded() && answer1.result() != null) {
                         final long itemSize = answer1.result().toLong();
                         myQueues.computeIfPresent(queueName, (s, queueProcessingState) -> {
@@ -475,7 +665,7 @@ public class QueueConsumerRunner {
                                 if (delayed.failed()) {
                                     log.error("Delayed execution has failed.", exceptionFactory.newException(delayed.cause()));
                                 }
-                                setMyQueuesState(queueName, QueueState.READY);
+                                resetQueueStateToReadyIfCurrent(queueName, consumingState);
                                 promise.complete();
                             });
                         }
@@ -504,6 +694,11 @@ public class QueueConsumerRunner {
         Promise<Void> promise = Promise.promise();
         String queueKey = keyspaceHelper.getQueuesPrefix() + queueName;
         redisService.lindex(queueKey, "0").onComplete(answer -> {
+            if (shouldStopDispatching(queueName)) {
+                resetQueueStateToReadyIfCurrent(queueName, consumingState);
+                promise.complete();
+                return;
+            }
             if (answer.failed()) {
                 log.error("Failed to peek queue '{}'", queueName, answer.cause());
                 promise.fail(answer.cause());
@@ -512,6 +707,11 @@ public class QueueConsumerRunner {
             Response response = answer.result();
             log.trace("RedisQues read queue lindex result: {}", response);
             if (response != null) {
+                if (shouldStopDispatching(queueName)) {
+                    resetQueueStateToReadyIfCurrent(queueName, consumingState);
+                    promise.complete();
+                    return;
+                }
                 processMessage(queueName, response.toString(), 1, false, consumingState).onComplete(processMessageAnswer -> {
                     if (processMessageAnswer.failed()) {
                         log.error("Failed to process queue '{}'", queueName, processMessageAnswer.cause());
@@ -523,7 +723,7 @@ public class QueueConsumerRunner {
             } else {
                 // This can happen when requests to consume happen at the same moment the queue is emptied.
                 log.debug("Got a request to consume from empty queue {}", queueName);
-                setMyQueuesState(queueName, QueueState.READY);
+                setMyQueuesStateIfCurrent(queueName, consumingState, QueueState.READY);
                 queueStatsService.dequeueStatisticMarkedForRemoval(queueName);
                 promise.complete();
 
@@ -562,6 +762,10 @@ public class QueueConsumerRunner {
         log.trace("RedsQues reschedule after failure for queue: {}", queueName);
 
         vertx.setTimer(retryInSeconds * 1000L, timerId -> {
+            if (shouldStopDispatching(queueName)) {
+                resetQueueStateToReadyIfCurrent(queueName, failedState);
+                return;
+            }
             if (failedState != null && myQueues.get(queueName) == failedState) {
                 queueStatsService.dequeueStatisticSetNextDequeueDueTimestamp(queueName, System.currentTimeMillis() + retryInSeconds * 1000L, reason);
             } else {
@@ -571,6 +775,10 @@ public class QueueConsumerRunner {
                 log.debug("RedisQues re-notify the consumer of queue '{}' at {}", queueName, new Date(System.currentTimeMillis()));
             }
             notifyConsumer(queueName).onComplete(event -> {
+                if (shouldStopDispatching(queueName)) {
+                    resetQueueStateToReadyIfCurrent(queueName, failedState);
+                    return;
+                }
                 if (event.failed()) {
                     log.warn("RedisQues failed to re-notify the consumer of queue '{}' after failure, queue will be picked up by the next periodic check",
                             queueName, exceptionFactory.newException("notifyConsumer(" + queueName + ") failed", event.cause()));
@@ -604,12 +812,29 @@ public class QueueConsumerRunner {
         return reset[0];
     }
 
+    private void setMyQueuesStateIfCurrent(String queueName, QueueProcessingState expectedState, QueueState state) {
+        myQueues.computeIfPresent(queueName, (s, queueProcessingState) -> {
+            if (queueProcessingState != expectedState) {
+                return queueProcessingState;
+            }
+            if (queueProcessingState.getState() == QueueState.CONSUMING && state == QueueState.READY) {
+                return new QueueProcessingState(QueueState.READY, currentTimeMillis());
+            }
+            queueProcessingState.setState(state);
+            return queueProcessingState;
+        });
+    }
+
     private void processMessageWithTimeout(final String queue, final String payload, final boolean batchQueue, final Handler<Map.Entry<Boolean, String>> handler) {
         long processorDelayMax = configurationProvider.configuration().getProcessorDelayMax();
         if (processorDelayMax > 0) {
             log.info("About to process message for queue {} with a maximum delay of {}ms", queue, processorDelayMax);
         }
         timer.executeDelayedMax(processorDelayMax).onComplete(delayed -> {
+            if (shouldStopDispatching(queue)) {
+                handler.handle(new AbstractMap.SimpleEntry<>(false, "Queue runner is stopping"));
+                return;
+            }
             if (delayed.failed()) {
                 log.error("Delayed execution has failed.", exceptionFactory.newException(delayed.cause()));
                 handler.handle(new AbstractMap.SimpleEntry<>(false, "Delayed execution has failed."));
@@ -631,16 +856,19 @@ public class QueueConsumerRunner {
                 boolean success;
                 String requestMsg = "OK"; // default ok
                 if (reply.succeeded()) {
-                    JsonObject body = reply.result().body();
-                    String status = body.getString(STATUS);
+                    JsonObject body = reply.result() == null ? null : reply.result().body();
+                    Object rawStatus = body == null ? null : body.getValue(STATUS);
+                    String status = rawStatus instanceof String ? (String) rawStatus : null;
                     success = OK.equals(status);
                     if (success) {
                         queueStatsService.dequeueStatisticSetLastDequeueSuccessTimestamp(queue,System.currentTimeMillis());
                     } else {
-                        String msg = body.getString(MESSAGE);
-                        StringBuilder sb = new StringBuilder(64 + status.length() + (msg == null ? 0 : msg.length()));
+                        String msg = body == null ? "Processor returned an empty reply"
+                                : Objects.toString(body.getValue(MESSAGE), null);
+                        String safeStatus = Objects.toString(status, "null");
+                        StringBuilder sb = new StringBuilder(64 + safeStatus.length() + (msg == null ? 0 : msg.length()));
                         sb.append("Queue processor failed with status: ");
-                        sb.append(status);
+                        sb.append(safeStatus);
                         sb.append(", Message: ");
                         sb.append(msg);
                         requestMsg = sb.toString();
