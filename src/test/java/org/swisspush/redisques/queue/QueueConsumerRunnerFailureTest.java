@@ -22,7 +22,6 @@ import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 
 import static org.junit.Assert.*;
@@ -77,6 +76,7 @@ public class QueueConsumerRunnerFailureTest {
         Response consumer = stringResponse(CONSUMER_ID);
         when(redisService.batch(anyList())).thenReturn(
                 Future.succeededFuture(Arrays.asList(null, consumer)));
+        when(redisService.refreshOwnershipAndGet(anyString(), eq(CONSUMER_ID), anyLong(), any())).thenReturn(Future.succeededFuture(consumer));
         when(redisService.hexists("locks", QUEUE)).thenReturn(Future.succeededFuture());
         when(statisticsCollector.queueMessageFailed(QUEUE)).thenReturn(1L);
         when(eventBus.request(NOTIFY_ADDRESS, QUEUE)).thenReturn(Future.succeededFuture());
@@ -89,46 +89,48 @@ public class QueueConsumerRunnerFailureTest {
 
     @Test
     public void consumeCompletesWhenRegistrationRefreshFails() {
-        when(redisService.batch(anyList())).thenReturn(Future.failedFuture(FAILURE_MESSAGE));
+        when(redisService.refreshOwnershipAndGet(anyString(), eq(CONSUMER_ID), anyLong(), any())).thenReturn(Future.failedFuture(FAILURE_MESSAGE));
 
         assertRegistrationFailureCompletes();
     }
 
     @Test
-    public void consumeCompletesWhenRegistrationResponseIsNull() {
-        when(redisService.batch(anyList())).thenReturn(Future.succeededFuture());
+    public void consumeRenotifiesWhenOwnershipKeyIsMissing() {
+        when(redisService.refreshOwnershipAndGet(anyString(), eq(CONSUMER_ID), anyLong(), any())).thenReturn(Future.succeededFuture());
 
-        assertRegistrationFailureCompletes();
+        assertCompletedSuccessfully(runner.consume(QUEUE));
+
+        assertNull(state());
+        verify(eventBus).request(NOTIFY_ADDRESS, QUEUE);
+        verify(queueStatsService).dequeueStatisticRemoveFromLocal(QUEUE);
+        verify(redisService, never()).hexists(anyString(), anyString());
     }
 
     @Test
-    public void consumeCompletesWhenRegistrationResponseIsEmpty() {
-        assertInvalidRegistrationResponse(Collections.emptyList());
+    public void consumeRenotifiesWhenOwnershipMovesToAnotherConsumer() {
+        Response otherConsumer = stringResponse("another-consumer");
+        when(redisService.refreshOwnershipAndGet(anyString(), eq(CONSUMER_ID), anyLong(), any())).thenReturn(Future.succeededFuture(otherConsumer));
+
+        assertCompletedSuccessfully(runner.consume(QUEUE));
+
+        assertNull(state());
+        verify(eventBus).request(NOTIFY_ADDRESS, QUEUE);
+        verify(queueStatsService).dequeueStatisticRemoveFromLocal(QUEUE);
+        verify(redisService, never()).hexists(anyString(), anyString());
     }
 
     @Test
-    public void consumeCompletesWhenRegistrationResponseHasTooFewEntries() {
-        assertInvalidRegistrationResponse(Collections.singletonList(stringResponse("1")));
-    }
-
-    @Test
-    public void consumeCompletesWhenRegistrationResponseHasTooManyEntries() {
-        assertInvalidRegistrationResponse(Arrays.asList(
-                stringResponse("1"), stringResponse(CONSUMER_ID), stringResponse("extra")));
-    }
-
-    @Test
-    public void consumeCompletesWhenRegistrationHasNoConsumer() {
-        Response expiration = stringResponse("1");
-        when(redisService.batch(anyList())).thenReturn(
-                Future.succeededFuture(Arrays.asList(expiration, null)));
+    public void consumeCompletesWhenLocallyOwnedQueueIsEmpty() {
+        when(redisService.lindex(QUEUE_KEY, "0")).thenReturn(Future.succeededFuture());
 
         assertCompletedSuccessfully(runner.consume(QUEUE));
 
         assertEquals(QueueState.READY, state().getState());
         assertTrue(state().getLastRegisterRefreshedMillis() > 0);
-        verifyNoInteractions(metrics, statisticsCollector, eventBus);
-        verify(redisService, never()).hexists(anyString(), anyString());
+        verify(metrics).perQueueMetricsRefresh(QUEUE);
+        verify(queueStatsService).dequeueStatisticMarkedForRemoval(QUEUE);
+        verify(eventBus, never()).request(NOTIFY_ADDRESS, QUEUE);
+        verify(redisService).hexists("locks", QUEUE);
         verify(vertx, never()).setTimer(anyLong(), any());
     }
 
@@ -178,6 +180,24 @@ public class QueueConsumerRunnerFailureTest {
         verify(redisService).lindex(QUEUE_KEY, "0");
         verify(vertx, times(1)).setTimer(anyLong(), any());
         verifyNoInteractions(eventBus);
+    }
+
+    @Test
+    public void previouslyScheduledRetryCannotReadOrNotifyAfterDrainStarts() {
+        when(redisService.lindex(QUEUE_KEY, "0")).thenReturn(Future.failedFuture(FAILURE_MESSAGE));
+
+        assertCompletedSuccessfully(runner.consume(QUEUE));
+        assertRetryScheduled(2000L);
+        Handler<Long> previouslyScheduledRetry = retryHandler;
+
+        assertCompletedSuccessfully(runner.stopAcceptingAndDrain());
+        verify(vertx).cancelTimer(1L);
+        previouslyScheduledRetry.handle(1L);
+
+        assertNotNull(state());
+        assertEquals(QueueState.READY, state().getState());
+        verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
+        verify(eventBus, never()).request(NOTIFY_ADDRESS, QUEUE);
     }
 
     @Test
@@ -416,11 +436,6 @@ public class QueueConsumerRunnerFailureTest {
 
         runner.consume(QUEUE);
         verify(redisService, times(2)).lindex(QUEUE_KEY, "0");
-    }
-
-    private void assertInvalidRegistrationResponse(List<Response> responses) {
-        when(redisService.batch(anyList())).thenReturn(Future.succeededFuture(responses));
-        assertRegistrationFailureCompletes();
     }
 
     private void assertRegistrationFailureCompletes() {
