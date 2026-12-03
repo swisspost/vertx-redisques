@@ -179,6 +179,13 @@ at-least-once, and safe forced handoff with a pending raw dequeue is not promise
 This is internal RedisQues ordering, not automatic shutdown ordering for all
 co-deployed verticles during `vertx.close()`.
 
+Successful shutdown also closes the Redisques HTTP listener and stops the
+default memory poller and metrics scheduler created by that RedisQues instance.
+Already-started background operations settle before final cleanup; listener
+startup/closure and background stopping share the same total deadline.
+Application-supplied memory providers, shared meter registries, and the Vert.x
+instance are not closed by Redisques.
+
 Redisques API for Vert.x - Eventbus
 
 **Evenbus Settings:**

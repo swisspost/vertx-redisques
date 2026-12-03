@@ -7,13 +7,16 @@ import io.vertx.core.Handler;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.eventbus.Message;
+import io.vertx.core.http.HttpServer;
 import io.vertx.core.json.JsonObject;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.swisspush.redisques.queue.QueueRegistryService;
+import org.swisspush.redisques.queue.QueueMetrics;
 import org.swisspush.redisques.util.MessageConsumerManager;
 import org.swisspush.redisques.util.DefaultRedisquesConfigurationProvider;
+import org.swisspush.redisques.util.DefaultMemoryUsageProvider;
 import org.swisspush.redisques.util.RedisquesAPI;
 import org.swisspush.redisques.util.ShutdownDeadline;
 
@@ -249,6 +252,101 @@ public class RedisQuesShutdownTest {
         assertTrue(timeout.getDiagnostics().contains("configuration release future pending"));
         configurationRelease.complete();
         verify(acquiredProvider, times(1)).release();
+    }
+
+    @Test
+    public void shutdownWaitsForPendingHttpStartupThenClosesListenerOnce() throws Exception {
+        Promise<HttpServer> startup = Promise.promise();
+        Promise<Void> listenerClose = Promise.promise();
+        HttpServer server = mock(HttpServer.class);
+        when(server.close()).thenReturn(listenerClose.future());
+        when(registry.stop(any(ShutdownDeadline.class))).thenReturn(Future.succeededFuture());
+        when(consumerManager.unregisterAll()).thenReturn(Future.succeededFuture());
+        setField(RedisQues.class, redisQues, "httpServerStartFuture", startup.future());
+
+        Future<Void> stop = redisQues.shutdown(2_000);
+        verify(server, never()).close();
+        startup.complete(server);
+        verify(server, timeout(3_000).times(1)).close();
+        assertFalse("shutdown waits for the actual listener close", stop.isComplete());
+        assertSame(stop, redisQues.shutdown(5_000));
+
+        listenerClose.complete();
+        awaitFuture(stop, "HTTP listener close");
+        assertTrue(stop.succeeded());
+        verify(server, times(1)).close();
+    }
+
+    @Test
+    public void timeoutInitiatesHeldHttpCloseAndReportsIt() throws Exception {
+        Promise<Void> listenerClose = Promise.promise();
+        HttpServer server = mock(HttpServer.class);
+        when(server.close()).thenReturn(listenerClose.future());
+        when(registry.stop(any(ShutdownDeadline.class))).thenReturn(Future.succeededFuture());
+        when(consumerManager.unregisterAll()).thenReturn(Future.succeededFuture());
+        setField(RedisQues.class, redisQues, "httpServerStartFuture", Future.succeededFuture(server));
+
+        Future<Void> stop = redisQues.shutdown(150);
+        awaitFuture(stop, "shutdown deadline while HTTP close is held");
+        assertTrue(stop.failed());
+        assertTrue(stop.cause() instanceof ShutdownDeadline.ShutdownTimeoutException);
+        assertTrue(((ShutdownDeadline.ShutdownTimeoutException) stop.cause()).getDiagnostics()
+                .contains("HTTP server close future pending"));
+        verify(server, times(1)).close();
+        listenerClose.complete();
+    }
+
+    @Test
+    public void injectedDefaultMemoryProviderIsNotStoppedAsOwnedResource() throws Exception {
+        DefaultMemoryUsageProvider injectedProvider = mock(DefaultMemoryUsageProvider.class);
+        setField(RedisQues.class, redisQues, "memoryUsageProvider", injectedProvider);
+        when(registry.stop(any(ShutdownDeadline.class))).thenReturn(Future.succeededFuture());
+        when(consumerManager.unregisterAll()).thenReturn(Future.succeededFuture());
+
+        Future<Void> stop = redisQues.shutdown(2_000);
+        awaitFuture(stop, "shutdown with injected memory provider");
+
+        assertTrue(stop.succeeded());
+        verifyNoInteractions(injectedProvider);
+    }
+
+    @Test
+    public void shutdownWaitsForOwnedBackgroundStops() throws Exception {
+        Promise<Void> memoryStop = Promise.promise();
+        DefaultMemoryUsageProvider ownedProvider = mock(DefaultMemoryUsageProvider.class);
+        QueueMetrics metrics = mock(QueueMetrics.class);
+        when(ownedProvider.stop()).thenReturn(memoryStop.future());
+        when(metrics.stop()).thenReturn(Future.succeededFuture());
+        when(registry.stop(any(ShutdownDeadline.class))).thenReturn(Future.succeededFuture());
+        when(consumerManager.unregisterAll()).thenReturn(Future.succeededFuture());
+        setField(RedisQues.class, redisQues, "ownedDefaultMemoryUsageProvider", ownedProvider);
+        setField(RedisQues.class, redisQues, "queueMetrics", metrics);
+
+        Future<Void> stop = redisQues.shutdown(2_000);
+        verify(ownedProvider, timeout(3_000).times(1)).stop();
+        verify(metrics, times(1)).stop();
+        assertFalse("shutdown waits for owned in-flight polling", stop.isComplete());
+        memoryStop.complete();
+        awaitFuture(stop, "owned background stop completion");
+        assertTrue(stop.succeeded());
+        verify(ownedProvider, times(1)).stop();
+    }
+
+    @Test
+    public void httpListenerCloseFailureFailsShutdownAfterCleanupAttempt() throws Exception {
+        HttpServer server = mock(HttpServer.class);
+        when(server.close()).thenReturn(Future.failedFuture("HTTP close failed"));
+        when(registry.stop(any(ShutdownDeadline.class))).thenReturn(Future.succeededFuture());
+        when(consumerManager.unregisterAll()).thenReturn(Future.succeededFuture());
+        setField(RedisQues.class, redisQues, "httpServerStartFuture", Future.succeededFuture(server));
+
+        Future<Void> stop = redisQues.shutdown(2_000);
+        awaitFuture(stop, "HTTP close failure");
+
+        assertTrue(stop.failed());
+        assertTrue(stop.cause().getMessage().contains("HTTP close failed"));
+        verify(consumerManager, times(1)).unregisterAll();
+        verify(server, times(1)).close();
     }
 
     @Test

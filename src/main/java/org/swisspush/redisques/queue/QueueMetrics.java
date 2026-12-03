@@ -4,6 +4,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.LongTaskTimer;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.micrometer.backends.BackendRegistries;
 import org.slf4j.Logger;
@@ -34,6 +35,7 @@ public class QueueMetrics {
     private Gauge consumerCounter;
     private AtomicInteger consumerCounterValue = new AtomicInteger(0);
     MetricsCollector metricsCollector;
+    private MetricsCollectorScheduler metricsCollectorScheduler;
     private Lock lock;
 
     void dequeueCounterIncrement() {
@@ -147,8 +149,12 @@ public class QueueMetrics {
             if (metricRefreshPeriod > 0) {
                 String identifier = cfg.getMicrometerMetricsIdentifier();
                 metricsCollector = new MetricsCollector(vertx, keyspaceHelper, identifier, meterRegistry, lock, metricRefreshPeriod);
-                new MetricsCollectorScheduler(vertx, metricsCollector, metricRefreshPeriod);
+                metricsCollectorScheduler = new MetricsCollectorScheduler(vertx, metricsCollector, metricRefreshPeriod);
             }
         }
+    }
+
+    public Future<Void> stop() {
+        return metricsCollectorScheduler == null ? Future.succeededFuture() : metricsCollectorScheduler.stop();
     }
 }

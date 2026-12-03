@@ -10,6 +10,7 @@ import io.vertx.core.Handler;
 import io.vertx.core.Promise;
 import io.vertx.core.eventbus.Message;
 import io.vertx.core.eventbus.MessageConsumer;
+import io.vertx.core.http.HttpServer;
 import io.vertx.core.json.JsonObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,8 +49,10 @@ public class RedisQues extends AbstractVerticle {
     private QueueStatisticsCollector queueStatisticsCollector;
     private MeterRegistry meterRegistry;
     private MemoryUsageProvider memoryUsageProvider;
+    private DefaultMemoryUsageProvider ownedDefaultMemoryUsageProvider;
     private RedisMonitor redisMonitor;
     private QueueMetrics queueMetrics;
+    private Future<HttpServer> httpServerStartFuture;
 
     private QueueRegistryService queueRegistryService;
     private QueueActionsService queueActionsService;
@@ -59,6 +62,8 @@ public class RedisQues extends AbstractVerticle {
     private Future<Void> shutdownFuture;
     private volatile Future<Void> configurationReleaseFuture;
     private volatile Future<Void> consumerReleaseFuture;
+    private volatile Future<Void> ownedBackgroundStopFuture;
+    private volatile Future<Void> httpServerCloseFuture;
 
     private final RedisQuesExceptionFactory exceptionFactory;
     private PeriodicSkipScheduler periodicSkipScheduler;
@@ -210,12 +215,13 @@ public class RedisQues extends AbstractVerticle {
         queueMetrics.initMicrometerMetrics();
         MeterRegistry resolvedRegistry = queueMetrics.getMeterRegistry();
 
-        RedisquesHttpRequestHandler.init(vertx, configuration, queueStatsService, exceptionFactory);
+        httpServerStartFuture = RedisquesHttpRequestHandler.start(vertx, configuration, queueStatsService, exceptionFactory);
 
         // only initialize memoryUsageProvider when not provided in the constructor
         if (memoryUsageProvider == null) {
-            memoryUsageProvider = new DefaultMemoryUsageProvider(redisService, vertx,
+            ownedDefaultMemoryUsageProvider = new DefaultMemoryUsageProvider(redisService, vertx,
                     configurationProvider.configuration().getMemoryUsageCheckIntervalSec());
+            memoryUsageProvider = ownedDefaultMemoryUsageProvider;
         }
         assert getQueuesItemsCountRedisRequestQuota != null;
 
@@ -402,24 +408,43 @@ public class RedisQues extends AbstractVerticle {
     private void beginShutdown(ShutdownDeadline deadline, Promise<Void> result) {
         deadline.addDiagnosticSupplier(this::consumerCleanupDiagnostic);
         deadline.addDiagnosticSupplier(this::configurationCleanupDiagnostic);
-        stopRedisMonitor();
-        deadline.setPhase("queue drain");
-        Future<Void> registryStop = queueRegistryService == null
-                ? Future.succeededFuture()
-                : queueRegistryService.stop(deadline);
-        deadline.within(registryStop, "queue drain and ownership release").onComplete(registryResult -> {
+        deadline.addDiagnosticSupplier(this::ownedBackgroundDiagnostic);
+        deadline.addDiagnosticSupplier(this::httpCloseDiagnostic);
+        try {
+            stopRedisMonitor();
+        } catch (RuntimeException cleanupFailure) {
+            log.warn("Failed to stop Redis monitor during shutdown", cleanupFailure);
+        }
+        deadline.setPhase("background stop and queue drain");
+        Future<Void> backgroundStop = stopOwnedBackgroundResourcesOnce();
+        Future<Void> registryStop;
+        try {
+            registryStop = queueRegistryService == null
+                    ? Future.succeededFuture()
+                    : queueRegistryService.stop(deadline);
+        } catch (RuntimeException ex) {
+            registryStop = Future.failedFuture(ex);
+        }
+        deadline.within(Future.join(backgroundStop, registryStop), "background stop and queue drain").onComplete(drainResult -> {
             if (deadline.isExpired()) {
                 return;
             }
-            deadline.setPhase("consumer unregister and configuration release");
-            Future<Void> consumerStop = unregisterConsumersOnce();
-            Future<Void> configurationStop = releaseConfigurationOnce();
-            deadline.within(Future.join(consumerStop, configurationStop), "consumer unregister and configuration release")
+            deadline.setPhase("HTTP server close");
+            Future<Void> httpClose = closeHttpServerOnce();
+            deadline.within(httpClose, "HTTP server close").onComplete(httpResult -> {
+                if (deadline.isExpired()) {
+                    return;
+                }
+                deadline.setPhase("consumer unregister and configuration release");
+                Future<Void> consumerStop = unregisterConsumersOnce();
+                Future<Void> configurationStop = releaseConfigurationOnce();
+                deadline.within(Future.join(consumerStop, configurationStop), "consumer unregister and configuration release")
                     .onComplete(cleanupResult -> {
                         if (deadline.isExpired()) {
                             return;
                         }
-                        Throwable failure = registryResult.failed() ? registryResult.cause()
+                        Throwable failure = drainResult.failed() ? drainResult.cause()
+                                : httpResult.failed() ? httpResult.cause()
                                 : cleanupResult.failed() ? cleanupResult.cause() : null;
                         if (deadline.complete() && failure == null) {
                             result.tryComplete();
@@ -428,6 +453,7 @@ public class RedisQues extends AbstractVerticle {
                             result.tryFail(failure == null ? new IllegalStateException("Shutdown deadline expired") : failure);
                         }
                     });
+            });
         });
     }
 
@@ -444,6 +470,16 @@ public class RedisQues extends AbstractVerticle {
             stopRedisMonitor();
         } catch (RuntimeException cleanupFailure) {
             log.warn("Failed to stop Redis monitor after shutdown timeout", cleanupFailure);
+        }
+        try {
+            stopOwnedBackgroundResourcesOnce();
+        } catch (RuntimeException cleanupFailure) {
+            log.warn("Failed to initiate owned background cleanup after shutdown timeout", cleanupFailure);
+        }
+        try {
+            closeHttpServerOnce();
+        } catch (RuntimeException cleanupFailure) {
+            log.warn("Failed to initiate HTTP server close after shutdown timeout", cleanupFailure);
         }
         try {
             unregisterConsumersOnce();
@@ -464,6 +500,65 @@ public class RedisQues extends AbstractVerticle {
         }
     }
 
+    private synchronized Future<Void> stopOwnedBackgroundResourcesOnce() {
+        if (ownedBackgroundStopFuture != null) {
+            return ownedBackgroundStopFuture;
+        }
+        Future<Void> memoryStop = Future.succeededFuture();
+        Future<Void> metricsStop = Future.succeededFuture();
+        try {
+            if (ownedDefaultMemoryUsageProvider != null) {
+                memoryStop = ownedDefaultMemoryUsageProvider.stop();
+            }
+        } catch (RuntimeException ex) {
+            memoryStop = Future.failedFuture(ex);
+        }
+        try {
+            if (queueMetrics != null) {
+                metricsStop = queueMetrics.stop();
+            }
+        } catch (RuntimeException ex) {
+            metricsStop = Future.failedFuture(ex);
+        }
+        ownedBackgroundStopFuture = Future.join(memoryStop, metricsStop).mapEmpty();
+        return ownedBackgroundStopFuture;
+    }
+
+    private synchronized Future<Void> closeHttpServerOnce() {
+        if (httpServerCloseFuture != null) {
+            return httpServerCloseFuture;
+        }
+        Promise<Void> closing = Promise.promise();
+        httpServerCloseFuture = closing.future();
+        Future<HttpServer> started = httpServerStartFuture;
+        if (started == null) {
+            closing.complete();
+            return httpServerCloseFuture;
+        }
+        started.onComplete(startResult -> {
+            if (startResult.failed() || startResult.result() == null) {
+                closing.complete();
+                return;
+            }
+            try {
+                startResult.result().close().onComplete(closing);
+            } catch (RuntimeException ex) {
+                closing.tryFail(ex);
+            }
+        });
+        return httpServerCloseFuture;
+    }
+
+    private String ownedBackgroundDiagnostic() {
+        Future<Void> stop = ownedBackgroundStopFuture;
+        return stop != null && !stop.isComplete() ? "owned background stop future pending" : null;
+    }
+
+    private String httpCloseDiagnostic() {
+        Future<Void> close = httpServerCloseFuture;
+        return close != null && !close.isComplete() ? "HTTP server close future pending" : null;
+    }
+
     private synchronized Future<Void> releaseConfigurationOnce() {
         if (configurationReleaseFuture != null) {
             return configurationReleaseFuture;
@@ -473,7 +568,11 @@ public class RedisQues extends AbstractVerticle {
             return configurationReleaseFuture;
         }
         configurationProviderAcquired = false;
-        configurationReleaseFuture = ((DefaultRedisquesConfigurationProvider) configurationProvider).release();
+        try {
+            configurationReleaseFuture = ((DefaultRedisquesConfigurationProvider) configurationProvider).release();
+        } catch (RuntimeException ex) {
+            configurationReleaseFuture = Future.failedFuture(ex);
+        }
         return configurationReleaseFuture;
     }
 
@@ -481,9 +580,13 @@ public class RedisQues extends AbstractVerticle {
         if (consumerReleaseFuture != null) {
             return consumerReleaseFuture;
         }
-        consumerReleaseFuture = consumerManager == null
-                ? Future.succeededFuture()
-                : consumerManager.unregisterAll();
+        try {
+            consumerReleaseFuture = consumerManager == null
+                    ? Future.succeededFuture()
+                    : consumerManager.unregisterAll();
+        } catch (RuntimeException ex) {
+            consumerReleaseFuture = Future.failedFuture(ex);
+        }
         return consumerReleaseFuture;
     }
 
