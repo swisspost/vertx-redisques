@@ -318,6 +318,7 @@ public class RedisQues extends AbstractVerticle {
 
     @Override
     public void stop(Promise<Void> stopPromise) {
+        Future<Void> metricsStop = queueMetrics == null ? Future.succeededFuture() : queueMetrics.stop();
         if (redisMonitor != null) {
             redisMonitor.stop();
             redisMonitor = null;
@@ -335,7 +336,7 @@ public class RedisQues extends AbstractVerticle {
             configurationStop = ((DefaultRedisquesConfigurationProvider) configurationProvider).release();
         }
 
-        Future.join(registryStop, consumerStop, configurationStop).<Void>mapEmpty().onComplete(stopPromise);
+        Future.join(metricsStop, registryStop, consumerStop, configurationStop).<Void>mapEmpty().onComplete(stopPromise);
     }
 
     public QueueStatisticsCollector getQueueStatisticsCollector() {
