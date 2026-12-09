@@ -1,5 +1,6 @@
 package org.swisspush.redisques.util;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -16,6 +17,7 @@ import org.swisspush.redisques.queue.KeyspaceHelper;
 import org.swisspush.redisques.queue.RedisService;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -24,6 +26,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
@@ -64,6 +67,7 @@ public class QueueStatisticsCollector {
     private final static String QUEUE_BACKPRESSURE = "backpressureTime";
     private final static String QUEUE_SLOWDOWNTIME = "slowdownTime";
     private final static long QUEUE_STATES_UPDATED_WITHIN_MS = 30_000L;
+    public static final long QUEUE_SIZE_CACHE_REFRESH_INTERVAL_MS = 30_000L;
 
     private final Map<String, AtomicLong> queueFailureCount = new HashMap<>();
     private final Map<String, Long> queueBackpressureTime = new HashMap<>();
@@ -79,6 +83,11 @@ public class QueueStatisticsCollector {
     private final Semaphore redisRequestQuota;
     private final UpperBoundParallel upperBoundParallel;
     private Long speedStatisticsTimerId;
+    private volatile Map<String, Long> cachedQueueSizes = Collections.emptyMap();
+    private final AtomicBoolean queueSizeCacheRefreshInProgress = new AtomicBoolean(false);
+    private volatile Long queueSizeCacheTimerId;
+    private volatile long queueSizeCacheRefreshIntervalMs = QUEUE_SIZE_CACHE_REFRESH_INTERVAL_MS;
+    private volatile boolean stopped;
 
 
     public QueueStatisticsCollector(
@@ -107,6 +116,13 @@ public class QueueStatisticsCollector {
      */
     public void stop() {
         log.debug("Stopping QueueStatisticsCollector");
+        synchronized (this) {
+            stopped = true;
+            if (queueSizeCacheTimerId != null) {
+                vertx.cancelTimer(queueSizeCacheTimerId);
+                queueSizeCacheTimerId = null;
+            }
+        }
         if (speedStatisticsTimerId != null) {
             boolean cancelled = vertx.cancelTimer(speedStatisticsTimerId);
             if (cancelled) {
@@ -450,24 +466,60 @@ public class QueueStatisticsCollector {
     /**
      * get a queue item size which updated by queuecheck and queue runner, and synced by eventbus,
      * which not accurately reflects the current item quantity.
+     * <p>
+     * The size is served from a locally cached snapshot, so this call completes immediately and never waits
+     * for the cluster-wide running-state collection. The cache is refreshed in the background every
+     * {@link #QUEUE_SIZE_CACHE_REFRESH_INTERVAL_MS} ms; the refresh timer is started lazily on the first call.
+     * Until the first refresh has completed the size is reported as 0 (fail-open); a failed refresh keeps the
+     * previously cached sizes.
      *
      * @param queueName
-     * @return approximate queueSize or 0 if not find
+     * @return an already completed future with the approximate queueSize, or 0 if not found
      */
     public Future<Long> getApproximateQueueSize(String queueName) {
-        Promise<Long> promise = Promise.promise();
+        ensureQueueSizeCacheRefreshing();
+        return succeededFuture(cachedQueueSizes.getOrDefault(queueName, 0L));
+    }
 
-        getAllApproximateQueueSize().onComplete(event -> {
-            if (event.failed()) {
-                log.warn("Fail-open queue size fallback for '{}' (using size=0 because running-state collection failed)",
-                        queueName, event.cause());
-                promise.complete(0L);
+    private void ensureQueueSizeCacheRefreshing() {
+        if (queueSizeCacheTimerId != null || stopped) {
+            return;
+        }
+        synchronized (this) {
+            if (queueSizeCacheTimerId != null || stopped) {
                 return;
             }
-            promise.complete(event.result().getOrDefault(queueName, 0L));
-        });
+            queueSizeCacheTimerId = vertx.setPeriodic(queueSizeCacheRefreshIntervalMs, timerId -> refreshQueueSizeCache());
+        }
+        refreshQueueSizeCache();
+    }
 
-        return promise.future();
+    /**
+     * Changes the queue size cache refresh interval. A running refresh timer is cancelled, the next
+     * {@link #getApproximateQueueSize(String)} call restarts it with the new interval and refreshes immediately.
+     */
+    @VisibleForTesting
+    public synchronized void setQueueSizeCacheRefreshIntervalMs(long intervalMs) {
+        queueSizeCacheRefreshIntervalMs = intervalMs;
+        if (queueSizeCacheTimerId != null) {
+            vertx.cancelTimer(queueSizeCacheTimerId);
+            queueSizeCacheTimerId = null;
+        }
+    }
+
+    private void refreshQueueSizeCache() {
+        if (!queueSizeCacheRefreshInProgress.compareAndSet(false, true)) {
+            return;
+        }
+        getAllApproximateQueueSize().onComplete(event -> {
+            queueSizeCacheRefreshInProgress.set(false);
+            if (event.failed()) {
+                log.warn("Queue size cache refresh failed, keeping the previous sizes until the next refresh",
+                        event.cause());
+                return;
+            }
+            cachedQueueSizes = event.result();
+        });
     }
 
 
@@ -495,7 +547,13 @@ public class QueueStatisticsCollector {
                 promise.fail(event.cause());
                 return;
             }
-            promise.complete(mergeQueueSizeFromAllQueueRunningStates(event.result().body().getJsonArray(RedisquesAPI.PAYLOAD)));
+            JsonObject body = event.result().body();
+            if (body == null || RedisquesAPI.ERROR.equals(body.getString(STATUS))) {
+                log.error("failed to get the queue running states, got error reply: {}", body);
+                promise.fail("failed to get the queue running states");
+                return;
+            }
+            promise.complete(mergeQueueSizeFromAllQueueRunningStates(body.getJsonArray(RedisquesAPI.PAYLOAD)));
         });
         return promise.future();
     }

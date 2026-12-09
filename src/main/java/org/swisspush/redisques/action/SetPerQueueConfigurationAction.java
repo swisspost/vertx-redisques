@@ -45,7 +45,13 @@ public class SetPerQueueConfigurationAction implements QueueAction {
             configName = filterPattern;
         }
         configurationValues.put(RedisquesAPI.PER_QUEUE_CONFIG_PATTERN, filterPattern);
-        redisquesConfigurationProvider.updateQueueConfiguration(configName, configurationValues);
+        try {
+            redisquesConfigurationProvider.updateQueueConfiguration(configName, configurationValues);
+        } catch (RuntimeException ex) {
+            log.warn("Rejected invalid queue configuration '{}': {}", configName, ex.toString());
+            event.reply(createErrorReply().put(MESSAGE, "Invalid queue configuration: " + ex.getMessage()));
+            return;
+        }
         event.reply(createOkReply());
     }
 }
