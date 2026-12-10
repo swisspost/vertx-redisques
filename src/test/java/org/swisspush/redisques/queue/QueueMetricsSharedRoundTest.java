@@ -7,6 +7,7 @@ import io.vertx.core.AsyncResult;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.eventbus.EventBus;
 import io.vertx.core.eventbus.Message;
@@ -169,6 +170,260 @@ public class QueueMetricsSharedRoundTest {
         }
     }
 
+    @Test
+    public void stopDrainsEveryStartedLeaderBranchAndRejectsTicksDuringDrain() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        Harness harness = new Harness(registry, "stop-drain");
+        try {
+            harness.startTimer();
+            harness.tick();
+            assertEquals(3, harness.requests.size());
+
+            Future<Void> stop = harness.metrics.stop();
+            assertFalse("stop waits for the in-flight round", stop.isComplete());
+            assertSame("repeated stop calls share the in-flight drain", stop, harness.metrics.stop());
+            harness.tick();
+            assertEquals("a queued timer tick cannot start work after stop", 3, harness.requests.size());
+
+            harness.replyActive(12);
+            harness.failMaxRequest("max collection failed");
+            assertFalse("stop waits for the outstanding state branch after a failure", stop.isComplete());
+            harness.replyState(4, 5);
+
+            assertTrue(stop.succeeded());
+        } finally {
+            harness.metrics.stop();
+        }
+    }
+
+    @Test
+    public void departingLeaderDrainsItsRoundWithoutWaitingForSurvivorsNewRound() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        Harness departing = new Harness(registry, "draining-leader");
+        Harness survivor = new Harness(registry, "draining-survivor");
+        try {
+            departing.startTimer();
+            departing.tick();
+            assertEquals(3, departing.requests.size());
+
+            Future<Void> departingStop = departing.metrics.stop();
+            assertFalse("departing leader waits for its pre-stop round", departingStop.isComplete());
+
+            survivor.startTimer();
+            survivor.tick();
+            assertEquals("survivor can start a round after handoff", 3, survivor.requests.size());
+            survivor.replyActive(70);
+            survivor.replyMax(90);
+            survivor.replyState(7, 8);
+
+            survivor.tick();
+            assertEquals("survivor can start another round while old work drains", 6, survivor.requests.size());
+            assertFalse("departing drain is still held by its own old round", departingStop.isComplete());
+
+            departing.replyActive(999);
+            departing.replyMax(888);
+            departing.replyState(999, 888);
+            assertTrue("departing stop does not wait for survivor work", departingStop.succeeded());
+            assertGauge(registry, MetricMeter.ACTIVE_QUEUES, "round-shared", 70);
+            assertGauge(registry, MetricMeter.MAX_QUEUE_SIZE, "round-shared", 90);
+            assertGauge(registry, MetricMeter.QUEUE_STATE_READY_SIZE, "round-shared", 7);
+            assertGauge(registry, MetricMeter.QUEUE_STATE_CONSUMING_SIZE, "round-shared", 8);
+
+            survivor.tick();
+            assertEquals("late departing completion cannot clear the survivor's round", 6, survivor.requests.size());
+            survivor.replyActive(71);
+            survivor.replyMax(91);
+            survivor.replyState(8, 9);
+        } finally {
+            departing.metrics.stop();
+            survivor.metrics.stop();
+        }
+    }
+
+    @Test
+    public void followerStopDrainsItsInFlightStateRequestButLeavesLeaderRunning() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        Harness leader = new Harness(registry, "state-leader");
+        Harness follower = new Harness(registry, "state-follower");
+        try {
+            leader.startTimer();
+            leader.tick();
+            leader.replyActive(5);
+            leader.replyMax(9);
+            leader.replyState(1, 2);
+            assertEquals("leader round has reached the follower state request", 1, follower.requests.size());
+
+            Future<Void> followerStop = follower.metrics.stop();
+            assertFalse("follower stop waits for its already-started state request", followerStop.isComplete());
+
+            follower.replyState(100, 200);
+            assertTrue(followerStop.succeeded());
+
+            leader.tick();
+            assertEquals("leader continues collecting after follower leaves", 6, leader.requests.size());
+            assertEquals("later rounds do not request state from the departed follower", 1, follower.requests.size());
+            leader.replyActive(6);
+            leader.replyMax(10);
+            leader.replyState(3, 4);
+        } finally {
+            follower.metrics.stop();
+            leader.metrics.stop();
+        }
+    }
+
+    @Test
+    public void stopDrainsPendingStateLockFailureAndGlobalBranches() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        Harness harness = new Harness(registry, "pending-lock");
+        Promise<Boolean> stateLock = Promise.promise();
+        try {
+            harness.stateLocks.add(stateLock.future());
+            harness.startTimer();
+            harness.tick();
+            assertEquals("state sampling waits on the pending lock", 2, harness.requests.size());
+
+            Future<Void> stop = harness.metrics.stop();
+            assertFalse(stop.isComplete());
+            harness.tick();
+            assertEquals("closed participant admits no new round", 2, harness.requests.size());
+            harness.replyActive(3);
+            harness.replyMax(4);
+            assertFalse("stop also waits for the admitted state-lock operation", stop.isComplete());
+            stateLock.fail("state lock failed");
+
+            assertTrue("a failed lock attempt settles participant drain", stop.succeeded());
+            assertEquals(2, harness.requests.size());
+        } finally {
+            harness.metrics.stop();
+        }
+    }
+
+    @Test
+    public void departedFollowerInCapturedStateSnapshotIsSkipped() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        Harness leader = new Harness(registry, "sampling-leader");
+        Harness follower = new Harness(registry, "sampling-follower");
+        try {
+            leader.startTimer();
+            leader.tick();
+            assertEquals("snapshot includes the follower after the successful state lock", 3, leader.requests.size());
+            assertTrue(follower.requests.isEmpty());
+
+            assertTrue("follower leaves after the state snapshot but before its request", follower.metrics.stop().succeeded());
+            leader.replyState(1, 2);
+            assertTrue("a departed follower receives no state request", follower.requests.isEmpty());
+
+            leader.replyActive(5);
+            leader.replyMax(9);
+        } finally {
+            follower.metrics.stop();
+            leader.metrics.stop();
+        }
+    }
+
+    @Test
+    public void reentrantStopDuringFirstLockCallWaitsForAllPreAdmittedOperations() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        Harness harness = new Harness(registry, "reentrant-stop");
+        Promise<Boolean> stateLock = Promise.promise();
+        AtomicReference<Future<Void>> reentrantStop = new AtomicReference<>();
+        try {
+            harness.stateLocks.add(stateLock.future());
+            harness.onActiveLockAcquire.set(() -> reentrantStop.set(harness.metrics.stop()));
+            harness.startTimer();
+            harness.tick();
+
+            Future<Void> stop = reentrantStop.get();
+            assertNotNull("first active lock acquisition requested stop", stop);
+            assertSame("stop remains idempotent while reentrant work drains", stop, harness.metrics.stop());
+            assertFalse("all branches were reserved before the first lock call", stop.isComplete());
+            assertEquals(2, harness.requests.size());
+
+            harness.tick();
+            assertEquals("a queued tick starts no new work after reentrant stop", 2, harness.requests.size());
+            harness.replyActive(5);
+            harness.replyMax(9);
+            assertFalse("the admitted state-lock operation still holds stop", stop.isComplete());
+            stateLock.complete(true);
+
+            assertTrue(stop.succeeded());
+        } finally {
+            harness.metrics.stop();
+        }
+    }
+
+    @Test
+    public void cleanupExceptionFailsAndCachesParticipantStopFuture() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        Harness departing = new Harness(registry, "cleanup-failure");
+        Harness survivor = new Harness(registry, "cleanup-survivor");
+        try {
+            departing.startTimer();
+            when(departing.vertx.cancelTimer(anyLong()))
+                    .thenThrow(new IllegalStateException("timer cancellation failed"))
+                    .thenReturn(true);
+
+            Future<Void> stop = departing.metrics.stop();
+            assertTrue("cleanup exception fails the stop future", stop.failed());
+            assertTrue(stop.cause().getMessage().contains("timer cancellation failed"));
+            assertSame("repeated stop returns the same failed future", stop, departing.metrics.stop());
+            verify(departing.vertx, times(1)).cancelTimer(anyLong());
+
+            assertTrue("the surviving participant can still clean up the owner", survivor.metrics.stop().succeeded());
+            assertTrue(registry.getMeters().stream().noneMatch(m -> m instanceof Gauge));
+        } finally {
+            departing.metrics.stop();
+            survivor.metrics.stop();
+        }
+    }
+
+    @Test
+    public void leaderDrainDoesNotWaitForForeignFollowerRequestButFollowerDrainDoes() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        Harness leader = new Harness(registry, "foreign-leader");
+        Harness follower = new Harness(registry, "foreign-follower");
+        try {
+            leader.startTimer();
+            leader.tick();
+            leader.replyActive(5);
+            leader.replyMax(9);
+            leader.replyState(1, 2);
+            assertEquals("leader state request advanced to the follower", 1, follower.requests.size());
+
+            Future<Void> leaderStop = leader.metrics.stop();
+            assertTrue("leader owns no operation for the follower's held reply", leaderStop.succeeded());
+            Future<Void> followerStop = follower.metrics.stop();
+            assertFalse("follower stop owns its already-started state request", followerStop.isComplete());
+
+            follower.replyState(3, 4);
+            assertTrue(followerStop.succeeded());
+        } finally {
+            follower.metrics.stop();
+            leader.metrics.stop();
+        }
+    }
+
+    @Test
+    public void synchronousOperationExceptionReleasesItsParticipantReservation() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        Harness harness = new Harness(registry, "sync-failure");
+        try {
+            harness.stateLockExceptions.add(new IllegalStateException("synchronous lock failure"));
+            harness.startTimer();
+            harness.tick();
+            assertEquals("active and max operations start despite state-lock throw", 2, harness.requests.size());
+
+            Future<Void> stop = harness.metrics.stop();
+            assertFalse(stop.isComplete());
+            harness.failActiveRequest("active request failed");
+            harness.failMaxRequest("max request failed");
+
+            assertTrue("synchronous state-lock exception does not leak its reservation", stop.succeeded());
+        } finally {
+            harness.metrics.stop();
+        }
+    }
+
     private static void assertGauge(MeterRegistry registry, MetricMeter meter, String id, double expected) {
         Gauge gauge = registry.get(meter.getId()).tag(MetricTags.IDENTIFIER.getId(), id).gauge();
         assertEquals(expected, gauge.value(), 0.0);
@@ -184,6 +439,8 @@ public class QueueMetricsSharedRoundTest {
         private final List<PendingRequest> requests = new ArrayList<>();
         private final Deque<Future<Boolean>> stateLocks = new ArrayDeque<>();
         private final Deque<Future<Boolean>> activeLocks = new ArrayDeque<>();
+        private final Deque<RuntimeException> stateLockExceptions = new ArrayDeque<>();
+        private final AtomicReference<Runnable> onActiveLockAcquire = new AtomicReference<>();
         private final String stateAddress;
         private final QueueMetrics metrics;
         private int lockCalls;
@@ -203,8 +460,15 @@ public class QueueMetricsSharedRoundTest {
             when(lock.acquireLock(anyString(), anyString(), anyLong())).thenAnswer(invocation -> {
                 lockCalls++;
                 String name = invocation.getArgument(0);
-                if (name.startsWith("updateQueueStateCount") && !stateLocks.isEmpty()) return stateLocks.removeFirst();
-                if (name.startsWith("updateActiveQueuesLock") && !activeLocks.isEmpty()) return activeLocks.removeFirst();
+                if (name.startsWith("updateQueueStateCount")) {
+                    if (!stateLockExceptions.isEmpty()) throw stateLockExceptions.removeFirst();
+                    if (!stateLocks.isEmpty()) return stateLocks.removeFirst();
+                }
+                if (name.startsWith("updateActiveQueuesLock")) {
+                    Runnable callback = onActiveLockAcquire.getAndSet(null);
+                    if (callback != null) callback.run();
+                    if (!activeLocks.isEmpty()) return activeLocks.removeFirst();
+                }
                 return Future.succeededFuture(true);
             });
             doAnswer(invocation -> {
@@ -260,6 +524,10 @@ public class QueueMetricsSharedRoundTest {
 
         private void failMaxRequest(String cause) {
             fail(request(null, buildMonitorOperation(true, 1)), cause);
+        }
+
+        private void failActiveRequest(String cause) {
+            fail(request(null, buildGetQueuesCountOperation()), cause);
         }
 
         private PendingRequest request(String address, Object body) {

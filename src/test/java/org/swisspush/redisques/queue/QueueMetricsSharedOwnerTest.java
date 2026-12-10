@@ -167,18 +167,22 @@ public class QueueMetricsSharedOwnerTest {
             awaitCondition(() -> pendingFirstStateReply.get() != null, 4);
 
             int requestsBeforeUndeploy = globalRequests.get();
-            await(firstVertx.undeploy(firstId));
-            firstId = null;
+            Future<Void> firstUndeploy = firstVertx.undeploy(firstId);
             awaitCondition(() -> gauge(registry, MetricMeter.QUEUE_STATE_READY_SIZE, "lifecycle").value() == 2.0
                     && gauge(registry, MetricMeter.QUEUE_STATE_CONSUMING_SIZE, "lifecycle").value() == 3.0
                     && gauge(registry, MetricMeter.ACTIVE_QUEUES, "lifecycle").value() == 70.0
                     && gauge(registry, MetricMeter.MAX_QUEUE_SIZE, "lifecycle").value() == 90.0
                     && globalRequests.get() >= requestsBeforeUndeploy + 4, 8);
             assertEquals(5, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
+            assertFalse("undeploy drains the held state request while the survivor keeps collecting",
+                    firstUndeploy.isComplete());
 
-            pendingFirstStateReply.get().reply(new JsonObject()
+            Message<JsonObject> heldReply = pendingFirstStateReply.getAndSet(null);
+            heldReply.reply(new JsonObject()
                     .put(QueueState.READY.name(), 999L)
                     .put(QueueState.CONSUMING.name(), 888L));
+            await(firstUndeploy);
+            firstId = null;
             int afterLateReply = globalRequests.get();
             awaitCondition(() -> globalRequests.get() >= afterLateReply + 2
                     && gauge(registry, MetricMeter.QUEUE_STATE_READY_SIZE, "lifecycle").value() == 2.0
@@ -189,7 +193,15 @@ public class QueueMetricsSharedOwnerTest {
             assertTrue(registry.getMeters().stream().noneMatch(m -> m instanceof Gauge));
             awaitCounterStable(globalRequests, TimeUnit.MILLISECONDS.toNanos(1200));
         } finally {
-            if (firstId != null) await(firstVertx.undeploy(firstId));
+            if (firstId != null) {
+                Message<JsonObject> heldReply = pendingFirstStateReply.getAndSet(null);
+                if (heldReply != null) {
+                    heldReply.reply(new JsonObject()
+                            .put(QueueState.READY.name(), 999L)
+                            .put(QueueState.CONSUMING.name(), 888L));
+                }
+                await(firstVertx.undeploy(firstId));
+            }
             if (secondId != null) await(secondVertx.undeploy(secondId));
             await(firstVertx.close());
             await(secondVertx.close());

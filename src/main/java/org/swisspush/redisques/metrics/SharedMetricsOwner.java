@@ -24,6 +24,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
  * Shares the five process-wide queue gauges for participants using the same registry and identifier.
@@ -189,17 +190,19 @@ public final class SharedMetricsOwner {
             roundInFlight = true;
             roundGeneration = tickGeneration;
             roundLeader = leader;
+            // Reserve the whole batch before a synchronous callback can initiate stop.
+            leader.inFlight += 3;
         }
-        Future<Void> activeUpdate = leader.collector.updateActiveQueuesCount(body -> {
+        Future<Void> activeUpdate = invokeReserved(leader, () -> leader.collector.updateActiveQueuesCount(body -> {
             synchronized (this) {
                 if (valid(leader, tickGeneration)) activeQueues.set(body.getLong(org.swisspush.redisques.util.RedisquesAPI.VALUE));
             }
-        });
-        Future<Void> maxUpdate = leader.collector.updateMaxQueueSize(body -> {
+        }));
+        Future<Void> maxUpdate = invokeReserved(leader, () -> leader.collector.updateMaxQueueSize(body -> {
             synchronized (this) {
                 if (valid(leader, tickGeneration)) maxQueueSize.set(leader.collector.extractMaxQueueSize(body));
             }
-        });
+        }));
         Future<Void> stateUpdate = collectState(leader, tickGeneration);
         Future.join(activeUpdate, maxUpdate, stateUpdate).onComplete(roundResult -> {
             if (roundResult.failed()) {
@@ -216,42 +219,47 @@ public final class SharedMetricsOwner {
     }
 
     private Future<Void> collectState(Participant leader, long tickGeneration) {
-        Promise<Void> promise = Promise.promise();
-        leader.collector.acquireQueueStateCountLock().onComplete(lockResult -> {
-            if (lockResult.failed()) {
-                log.warn("Failed to acquire queue state metrics lock", lockResult.cause());
-                promise.complete();
-                return;
-            }
-            if (!lockResult.result() || !valid(leader, tickGeneration)) {
-                promise.complete();
-                return;
-            }
-            List<Participant> snapshot;
-            synchronized (this) {
-                if (!valid(leader, tickGeneration)) {
-                    promise.complete();
-                    return;
-                }
-                snapshot = new ArrayList<>(participants);
-            }
-            collectState(snapshot, 0, leader, tickGeneration, promise);
-        });
-        return promise.future();
+        return invokeReserved(leader, leader.collector::acquireQueueStateCountLock)
+                .compose(lockResult -> {
+                    if (!lockResult) return Future.succeededFuture();
+                    List<Participant> snapshot;
+                    synchronized (this) {
+                        if (!valid(leader, tickGeneration)) return Future.succeededFuture();
+                        snapshot = new ArrayList<>(participants);
+                    }
+                    Promise<Void> collected = Promise.promise();
+                    collectState(snapshot, 0, leader, tickGeneration, collected);
+                    return collected.future();
+                })
+                .recover(failure -> {
+                    log.warn("Failed to acquire or collect queue state metrics", failure);
+                    return Future.succeededFuture();
+                });
     }
 
     private void collectState(List<Participant> snapshot, int index, Participant leader, long tickGeneration,
                               Promise<Void> promise) {
-        if (!valid(leader, tickGeneration)) {
-            promise.complete();
+        int next = index;
+        while (next < snapshot.size()) {
+            Participant participant = snapshot.get(next++);
+            if (!reserveStateRequest(leader, tickGeneration, participant)) continue;
+            int nextIndex = next;
+            invokeReserved(participant, () -> participant.collector.requestMyQueuesStateCount(body -> {
+                synchronized (this) {
+                    if (valid(leader, tickGeneration) && participants.contains(participant)) {
+                        participant.collector.applyQueueStateCount(body);
+                    }
+                }
+            })).onComplete(requestResult -> {
+                if (requestResult.failed()) {
+                    log.warn("Failed to collect queue state metrics for a participant", requestResult.cause());
+                }
+                collectState(snapshot, nextIndex, leader, tickGeneration, promise);
+            });
             return;
         }
-        if (index == snapshot.size()) {
-            synchronized (this) {
-                if (!valid(leader, tickGeneration)) {
-                    promise.complete();
-                    return;
-                }
+        synchronized (this) {
+            if (valid(leader, tickGeneration)) {
                 long ready = 0, consuming = 0;
                 for (Participant participant : snapshot) {
                     if (participants.contains(participant)) {
@@ -262,34 +270,65 @@ public final class SharedMetricsOwner {
                 readyQueues.set(ready);
                 consumingQueues.set(consuming);
             }
-            promise.complete();
-            return;
         }
-        Participant participant = snapshot.get(index);
-        if (!valid(leader, tickGeneration)) {
-            promise.complete();
-            return;
-        }
-        participant.collector.requestMyQueuesStateCount(body -> {
-            synchronized (this) {
-                if (valid(leader, tickGeneration) && participants.contains(participant)) {
-                    participant.collector.applyQueueStateCount(body);
-                }
-            }
-        })
-                .onComplete(result -> collectState(snapshot, index + 1, leader, tickGeneration, promise));
+        promise.tryComplete();
     }
 
-    private synchronized boolean valid(Participant owner, long expectedGeneration) {
+    private boolean reserveStateRequest(Participant leader, long tickGeneration, Participant participant) {
+        synchronized (this) {
+            if (!valid(leader, tickGeneration) || participant.closed || !participants.contains(participant)) {
+                return false;
+            }
+            participant.inFlight++;
+            return true;
+        }
+    }
+
+    private <T> Future<T> invokeReserved(Participant participant, Supplier<Future<T>> operation) {
+        Future<T> operationFuture;
+        try {
+            operationFuture = operation.get();
+        } catch (RuntimeException | Error failure) {
+            participant.operationFinished();
+            return Future.failedFuture(failure);
+        }
+        Promise<T> result = Promise.promise();
+        operationFuture.onComplete(operationResult -> {
+            participant.operationFinished();
+            if (operationResult.succeeded()) result.tryComplete(operationResult.result());
+            else result.tryFail(operationResult.cause());
+        });
+        return result.future();
+    }
+
+    private void operationFinished(Participant participant) {
+        boolean completeStop;
+        synchronized (this) {
+            participant.inFlight--;
+            completeStop = participant.cleanupComplete && participant.inFlight == 0;
+        }
+        if (completeStop) participant.stopPromise.tryComplete();
+    }
+
+    private boolean valid(Participant owner, long expectedGeneration) {
         return generation == expectedGeneration && schedulerOwner == owner && participants.contains(owner);
     }
 
-    private void leave(Participant participant) {
+    private Future<Void> leave(Participant participant) {
+        try {
+            return leaveParticipant(participant);
+        } catch (RuntimeException | Error failure) {
+            participant.stopPromise.tryFail(failure);
+            return participant.stopFuture;
+        }
+    }
+
+    private Future<Void> leaveParticipant(Participant participant) {
         Participant replacement = null;
         long replacementGeneration = -1;
         synchronized (OWNERS) {
             synchronized (this) {
-                if (!participants.remove(participant)) return;
+                if (!participants.remove(participant)) return participant.stopFuture;
                 participant.closed = true;
                 consumers.addAndGet(-participant.consumerCount.get());
                 participant.consumerCount.set(0);
@@ -324,7 +363,21 @@ public final class SharedMetricsOwner {
                 }
             }
         }
-        if (replacement != null) startTimer(replacement, replacementGeneration);
+        if (replacement != null) {
+            try {
+                startTimer(replacement, replacementGeneration);
+            } catch (RuntimeException | Error failure) {
+                log.warn("Failed to start replacement shared metrics timer", failure);
+                replacement.close();
+            }
+        }
+        boolean completeStop;
+        synchronized (this) {
+            participant.cleanupComplete = true;
+            completeStop = participant.inFlight == 0;
+        }
+        if (completeStop) participant.stopPromise.tryComplete();
+        return participant.stopFuture;
     }
 
     public final class Participant implements AutoCloseable {
@@ -332,7 +385,11 @@ public final class SharedMetricsOwner {
         private final Context context;
         private final MetricsCollector collector;
         private final AtomicInteger consumerCount = new AtomicInteger();
+        private final Promise<Void> stopPromise = Promise.promise();
+        private final Future<Void> stopFuture = stopPromise.future();
         private boolean closed;
+        private boolean cleanupComplete;
+        private int inFlight;
 
         private Participant(Vertx vertx, KeyspaceHelper helper, Lock lock, long intervalSec) {
             this.vertx = vertx;
@@ -349,8 +406,17 @@ public final class SharedMetricsOwner {
             }
         }
 
+        /** Leaves immediately, then waits for this participant's admitted operations, not its peers' work. */
+        public Future<Void> stop() {
+            return leave(this);
+        }
+
         @Override public void close() {
-            leave(this);
+            stop();
+        }
+
+        private void operationFinished() {
+            SharedMetricsOwner.this.operationFinished(this);
         }
     }
 }

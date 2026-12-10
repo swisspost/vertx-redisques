@@ -151,8 +151,7 @@ public class QueueMetrics {
 
     public Future<Void> stop() {
         if (metricsParticipant != null) {
-            metricsParticipant.close();
-            metricsParticipant = null;
+            return metricsParticipant.stop();
         }
         return Future.succeededFuture();
     }
