@@ -14,14 +14,14 @@ import io.vertx.core.json.JsonObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.AbstractMap;
+
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class QueueConfigurationProvider implements AutoCloseable {
@@ -43,13 +43,21 @@ public class QueueConfigurationProvider implements AutoCloseable {
     private volatile Long queueConfigCleanupTimerId;
 
     // For max the performance, split all configs in to different categories, so not in use setting will
-    // not into loop
-    private final Map<String, AbstractMap.SimpleEntry<Pattern, List<Integer>>> retryIntervalConfigs = new ConcurrentHashMap<>();
-    private final Map<String, AbstractMap.SimpleEntry<Pattern, Integer>> maxQueueEntriesConfigs = new ConcurrentHashMap<>();
-    private final Map<String, AbstractMap.SimpleEntry<Pattern, EnqueueDelayPair>> enqueueDelayConfigs = new ConcurrentHashMap<>();
-    private final Map<String, AbstractMap.SimpleEntry<Pattern, Long>> enqueuePatrolConfigs = new ConcurrentHashMap<>();
-    private final Map<String, AbstractMap.SimpleEntry<Pattern, BatchQueueItemsConfig>> batchQueueItemsConfigs = new ConcurrentHashMap<>();
+    // not into loop. All categories are keyed by config name (same key as queueConfigurations), so configs
+    // sharing the same pattern don't overwrite each other. When multiple configs match a queue, the one with
+    // the highest priority wins (ties are broken by config name).
+    private final PrioritizedSettings<List<Integer>> retryIntervalConfigs = new PrioritizedSettings<>();
+    private final PrioritizedSettings<Integer> maxQueueEntriesConfigs = new PrioritizedSettings<>();
+    private final PrioritizedSettings<EnqueueDelayPair> enqueueDelayConfigs = new PrioritizedSettings<>();
+    private final PrioritizedSettings<Long> enqueuePatrolConfigs = new PrioritizedSettings<>();
+    private final PrioritizedSettings<BatchQueueItemsConfig> batchQueueItemsConfigs = new PrioritizedSettings<>();
 
+    /**
+     * Orders configurations by priority (highest first), then by config name for a deterministic tie-break.
+     */
+    private static final Comparator<Map.Entry<String, QueueConfiguration>> CONFIG_PRECEDENCE =
+            Comparator.<Map.Entry<String, QueueConfiguration>>comparingInt(e -> e.getValue().getPriority()).reversed()
+                    .thenComparing(Map.Entry::getKey);
 
     private static class EnqueueDelayPair {
         public float enqueueDelayFactorMillis = 0;
@@ -112,10 +120,7 @@ public class QueueConfigurationProvider implements AutoCloseable {
             String operation = body.getString(RedisquesAPI.OPERATION);
             if (DELETE.equals(operation)) {
                 final String configName = event.body().getString(RedisquesAPI.PER_QUEUE_CONFIG_NAME);
-                QueueConfiguration removedConfig = queueConfigurations.remove(configName);
-                if (removedConfig != null) {
-                    removeQueueConfigurationCategories(removedConfig);
-                }
+                removeQueueConfigurationInternal(configName);
                 log.debug("delete config {} from instance {}", configName, uid);
             } else {
                 log.warn("Unsupported operation: {}", operation);
@@ -190,75 +195,52 @@ public class QueueConfigurationProvider implements AutoCloseable {
     }
 
     /**
-     * find first matching Queue-Configuration
+     * find the matching Queue-Configuration with the highest priority (ties broken by config name)
      *
-     * @param queueName search first configuration for that queue-name
+     * @param queueName search configuration for that queue-name
      * @return null when no queueConfiguration's RegEx matches given queueName - else the QueueConfiguration
      */
     QueueConfiguration findQueueConfiguration(String queueName) {
-        for (QueueConfiguration queueConfiguration : queueConfigurations.values()) {
-            if (queueConfiguration.compiledPattern().matcher(queueName).matches()) {
-                return queueConfiguration;
-            }
-        }
-        return null;
+        return queueConfigurations.entrySet().stream()
+                .filter(e -> e.getValue().compiledPattern().matcher(queueName).matches())
+                .min(CONFIG_PRECEDENCE)
+                .map(Map.Entry::getValue)
+                .orElse(null);
     }
 
     public BatchQueueItemsConfig findBatchQueueItemsConfig(String queueName) {
-        for (Map.Entry<Pattern, BatchQueueItemsConfig> entry : batchQueueItemsConfigs.values()) {
-            if (entry.getKey().matcher(queueName).matches()) {
-                return entry.getValue();
-            }
-        }
-        return null;
+        return batchQueueItemsConfigs.find(queueName);
     }
 
     public List<Integer> findRetryIntervalConfig(String queueName) {
-        for (Map.Entry<Pattern, List<Integer>> entry : retryIntervalConfigs.values()) {
-            if (entry.getKey().matcher(queueName).matches()) {
-                return entry.getValue();
-            }
-        }
-        return null;
+        return retryIntervalConfigs.find(queueName);
     }
 
     public long findEnqueueDelayConfig(String queueName, long queueLength) {
-        for (Map.Entry<Pattern, EnqueueDelayPair> entry : enqueueDelayConfigs.values()) {
-            if (entry.getKey().matcher(queueName).matches()) {
-                EnqueueDelayPair enqueueDelayPair = entry.getValue();
-
-                float enqueueDelayFactorMillis = enqueueDelayPair.enqueueDelayFactorMillis;
-                if (enqueueDelayFactorMillis > 0f) {
-                    // minus one as we need the queueLength _before_ our en-queue here
-                    long delayReplyMillis = (long) ((queueLength - 1) * enqueueDelayFactorMillis);
-                    long max = enqueueDelayPair.enqueueDelayMillis;
-                    if (max > 0 && delayReplyMillis > max) {
-                        return max;
-                    }
-                    return delayReplyMillis;
-                }
-                return 0L;
+        EnqueueDelayPair enqueueDelayPair = enqueueDelayConfigs.find(queueName);
+        if (enqueueDelayPair == null) {
+            return 0L;
+        }
+        float enqueueDelayFactorMillis = enqueueDelayPair.enqueueDelayFactorMillis;
+        if (enqueueDelayFactorMillis > 0f) {
+            // minus one as we need the queueLength _before_ our en-queue here
+            long delayReplyMillis = (long) ((queueLength - 1) * enqueueDelayFactorMillis);
+            long max = enqueueDelayPair.enqueueDelayMillis;
+            if (max > 0 && delayReplyMillis > max) {
+                return max;
             }
+            return delayReplyMillis;
         }
         return 0L;
     }
 
     public Integer findMaxQueueEntriesConfig(String queueName) {
-        for (Map.Entry<Pattern, Integer> entry : maxQueueEntriesConfigs.values()) {
-            if (entry.getKey().matcher(queueName).matches()) {
-                return entry.getValue();
-            }
-        }
-        return null;
+        return maxQueueEntriesConfigs.find(queueName);
     }
 
     public long findEnqueuePatrolConfig(String queueName) {
-        for (Map.Entry<Pattern, Long> entry : enqueuePatrolConfigs.values()) {
-            if (entry.getKey().matcher(queueName).matches()) {
-                return entry.getValue();
-            }
-        }
-        return 0;
+        Long limit = enqueuePatrolConfigs.find(queueName);
+        return limit == null ? 0 : limit;
     }
 
 
@@ -296,7 +278,7 @@ public class QueueConfigurationProvider implements AutoCloseable {
      * @param configName the config name will delete
      */
     public void removeQueueConfiguration(String configName) {
-        queueConfigurations.remove(configName);
+        removeQueueConfigurationInternal(configName);
         // publish to other instances in the cluster.
         JsonObject payload = new JsonObject();
         payload.put(QUEUE_CONFIG_SENDER_ID, uid);
@@ -336,6 +318,10 @@ public class QueueConfigurationProvider implements AutoCloseable {
             throw new IllegalArgumentException("queue configuration pattern is empty");
         }
 
+        // an existing config is updated by reference, so validate everything on a scratch instance first:
+        // a rejected update must not leave the existing config half applied.
+        applyConfigurationValues(new QueueConfiguration(), jsonObject);
+
         if (queueConfiguration == null) {
             // we don't have a config with given name.
             queueConfiguration = new QueueConfiguration(pattern);
@@ -343,7 +329,16 @@ public class QueueConfigurationProvider implements AutoCloseable {
         }
 
         queueConfiguration.withLastRegisterTime(System.currentTimeMillis());
+        applyConfigurationValues(queueConfiguration, jsonObject);
 
+        // exists one is updates by reference
+        if (isNew) {
+            queueConfigurations.put(name, queueConfiguration);
+        }
+        updateQueueConfigurationCategories(name, queueConfiguration);
+    }
+
+    private static void applyConfigurationValues(QueueConfiguration queueConfiguration, JsonObject jsonObject) {
         if (jsonObject.containsKey(RedisquesAPI.PER_QUEUE_CONFIG_EXPIRE_TIMEOUT)) {
             queueConfiguration.withConfigExpireTimeout(jsonObject.getLong(RedisquesAPI.PER_QUEUE_CONFIG_EXPIRE_TIMEOUT));
         }
@@ -373,77 +368,78 @@ public class QueueConfigurationProvider implements AutoCloseable {
         if (jsonObject.containsKey(RedisquesAPI.PER_QUEUE_CONFIG_MAX_QUEUE_PATROL_LIMIT)) {
             queueConfiguration.withEnqueuePatrolLimit(jsonObject.getInteger(RedisquesAPI.PER_QUEUE_CONFIG_MAX_QUEUE_PATROL_LIMIT));
         }
-
-        // exists one is updates by reference
-        if (isNew) {
-            queueConfigurations.put(name, queueConfiguration);
+        if (jsonObject.containsKey(RedisquesAPI.PER_QUEUE_CONFIG_PRIORITY)) {
+            queueConfiguration.withPriority(jsonObject.getInteger(RedisquesAPI.PER_QUEUE_CONFIG_PRIORITY));
         }
-        updateQueueConfigurationCategories(queueConfiguration);
     }
 
-    // remove config from all categories
-    private void updateQueueConfigurationCategories(QueueConfiguration queueConfiguration) {
-        final String patternString = queueConfiguration.getPattern();
-        final Pattern pattern = queueConfiguration.compiledPattern();
+    private void removeQueueConfigurationInternal(String configName) {
+        if (queueConfigurations.remove(configName) != null) {
+            removeQueueConfigurationCategories(configName);
+        }
+    }
+
+    // sync config into all categories, keyed by config name
+    private void updateQueueConfigurationCategories(String configName, QueueConfiguration queueConfiguration) {
         // Retry intervals
         if (queueConfiguration.getRetryIntervals() == null || queueConfiguration.getRetryIntervals().length == 0) {
             // We don't have a setting for this
-            retryIntervalConfigs.remove(patternString);
+            retryIntervalConfigs.remove(configName);
         } else {
             List<Integer> retryIntervalsList = Arrays.stream(queueConfiguration.getRetryIntervals())
                     .boxed()
                     .collect(Collectors.toList());
 
-            retryIntervalConfigs.put(patternString, new AbstractMap.SimpleEntry<>(pattern, retryIntervalsList));
+            retryIntervalConfigs.put(configName, queueConfiguration, retryIntervalsList);
         }
 
         // Max Queue Entries
         if (queueConfiguration.getMaxQueueEntries() <= 0) {
             // We don't have a setting for this
-            maxQueueEntriesConfigs.remove(patternString);
+            maxQueueEntriesConfigs.remove(configName);
         } else {
-            maxQueueEntriesConfigs.put(patternString, new AbstractMap.SimpleEntry<>(pattern, queueConfiguration.getMaxQueueEntries()));
+            maxQueueEntriesConfigs.put(configName, queueConfiguration, queueConfiguration.getMaxQueueEntries());
         }
 
         //Enqueue Patrol
         if (queueConfiguration.getEnqueuePatrolLimit() <= 0) {
             // We don't have a setting for this
-            enqueuePatrolConfigs.remove(patternString);
+            enqueuePatrolConfigs.remove(configName);
         } else {
-            enqueuePatrolConfigs.put(patternString, new AbstractMap.SimpleEntry<>(pattern, queueConfiguration.getEnqueuePatrolLimit()));
+            enqueuePatrolConfigs.put(configName, queueConfiguration, queueConfiguration.getEnqueuePatrolLimit());
         }
 
         // Enqueue Delay
         if (queueConfiguration.getEnqueueDelayFactorMillis() <= 0) {
             // We don't have a setting for this
-            enqueueDelayConfigs.remove(patternString);
+            enqueueDelayConfigs.remove(configName);
         } else {
             EnqueueDelayPair enqueueDelayPair = new EnqueueDelayPair();
             enqueueDelayPair.enqueueDelayFactorMillis = queueConfiguration.getEnqueueDelayFactorMillis();
             enqueueDelayPair.enqueueDelayMillis = queueConfiguration.getEnqueueMaxDelayMillis();
-            enqueueDelayConfigs.put(patternString, new AbstractMap.SimpleEntry<>(pattern, enqueueDelayPair));
+            enqueueDelayConfigs.put(configName, queueConfiguration, enqueueDelayPair);
         }
 
         // batch queue item dispatch
         if (queueConfiguration.getMaximumItemInBatchDispatch() <= 0) {
             // We don't have a setting for this
-            batchQueueItemsConfigs.remove(patternString);
+            batchQueueItemsConfigs.remove(configName);
         } else {
             BatchQueueItemsConfig batchQueueItemsConfig = new BatchQueueItemsConfig();
             batchQueueItemsConfig.maximumItemInBatchDispatch = queueConfiguration.getMaximumItemInBatchDispatch();
             batchQueueItemsConfig.minimumItemInBatchDispatch = queueConfiguration.getMinimumItemInBatchDispatch();
             batchQueueItemsConfig.maxBatchItemDispatchWaitTimeout = queueConfiguration.getMaxBatchItemDispatchWaitTimeout();
-            batchQueueItemsConfigs.put(patternString, new AbstractMap.SimpleEntry<>(pattern, batchQueueItemsConfig));
+            batchQueueItemsConfigs.put(configName, queueConfiguration, batchQueueItemsConfig);
         }
     }
 
     // remove config from all categories
-    private void removeQueueConfigurationCategories(QueueConfiguration removedConfig) {
-        retryIntervalConfigs.remove(removedConfig.getPattern());
-        maxQueueEntriesConfigs.remove(removedConfig.getPattern());
-        enqueueDelayConfigs.remove(removedConfig.getPattern());
-        enqueuePatrolConfigs.remove(removedConfig.getPattern());
-        batchQueueItemsConfigs.remove(removedConfig.getPattern());
+    private void removeQueueConfigurationCategories(String configName) {
+        retryIntervalConfigs.remove(configName);
+        maxQueueEntriesConfigs.remove(configName);
+        enqueueDelayConfigs.remove(configName);
+        enqueuePatrolConfigs.remove(configName);
+        batchQueueItemsConfigs.remove(configName);
     }
 
     @VisibleForTesting
@@ -455,7 +451,7 @@ public class QueueConfigurationProvider implements AutoCloseable {
         if (defaultQueueConfigurations != null) {
             defaultQueueConfigurations.forEach(queueConfiguration -> {
                 queueConfigurations.put(queueConfiguration.getPattern(), queueConfiguration);
-                updateQueueConfigurationCategories(queueConfiguration);
+                updateQueueConfigurationCategories(queueConfiguration.getPattern(), queueConfiguration);
             });
         }
     }
@@ -468,7 +464,7 @@ public class QueueConfigurationProvider implements AutoCloseable {
             if (entry.getValue().getConfigExpireTimeout() > 0) {
                 long expires = (entry.getValue().getConfigExpireTimeout() * 1000) + entry.getValue().getLastRegisterTime();
                 if (expires < System.currentTimeMillis()) {
-                    removeQueueConfigurationCategories(entry.getValue());
+                    removeQueueConfigurationCategories(entry.getKey());
                     iterator.remove();
                 }
             }

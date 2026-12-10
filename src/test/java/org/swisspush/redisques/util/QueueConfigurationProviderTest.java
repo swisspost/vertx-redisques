@@ -317,6 +317,134 @@ public class QueueConfigurationProviderTest {
         });
     }
 
+    @Test
+    public void testQueueConfigsWithSamePatternAreIndependent(TestContext context) {
+        Async async = context.async();
+        Vertx vertx = Vertx.vertx();
+        QueueConfigurationProvider.provider(vertx, List.of(), 1_000).get().onComplete(event -> {
+            QueueConfigurationProvider provider = event.result();
+
+            provider.updateQueueConfiguration("limiter", new JsonObject()
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_PATTERN, "shared.*")
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_MAX_QUEUE_PATROL_LIMIT, 42));
+            provider.updateQueueConfiguration("retries", new JsonObject()
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_PATTERN, "shared.*")
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_RETRY_INTERVALS, new JsonArray().add(1).add(2)));
+
+            // the second config must not wipe the patrol limit of the first one
+            context.assertEquals(42L, provider.findEnqueuePatrolConfig("shared-queue"));
+            context.assertEquals(2, provider.findRetryIntervalConfig("shared-queue").size());
+
+            // updating one config again must not touch the other
+            provider.updateQueueConfiguration("retries", new JsonObject()
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_PATTERN, "shared.*")
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_RETRY_INTERVALS, new JsonArray().add(5)));
+            context.assertEquals(42L, provider.findEnqueuePatrolConfig("shared-queue"));
+            context.assertEquals(1, provider.findRetryIntervalConfig("shared-queue").size());
+            vertx.close().onComplete(context.asyncAssertSuccess(closed -> async.complete()));
+        });
+    }
+
+    @Test
+    public void testQueueConfigRemoveClearsSettingsLocally(TestContext context) {
+        Async async = context.async();
+        Vertx vertx = Vertx.vertx();
+        QueueConfigurationProvider.provider(vertx, List.of(), 1_000).get().onComplete(event -> {
+            QueueConfigurationProvider provider = event.result();
+            provider.updateQueueConfiguration("to_remove", createQueueConfiguration("removeme.*").asJsonObject()
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_MAX_QUEUE_PATROL_LIMIT, 7)
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_MAXIMUM_ITEM_IN_BATCH_DISPATCH, 5));
+            context.assertEquals(7L, provider.findEnqueuePatrolConfig("removeme-q"));
+
+            provider.removeQueueConfiguration("to_remove");
+
+            context.assertEquals(0L, provider.findEnqueuePatrolConfig("removeme-q"));
+            context.assertNull(provider.findRetryIntervalConfig("removeme-q"));
+            context.assertNull(provider.findMaxQueueEntriesConfig("removeme-q"));
+            context.assertEquals(0L, provider.findEnqueueDelayConfig("removeme-q", 10));
+            context.assertNull(provider.findBatchQueueItemsConfig("removeme-q"));
+            vertx.close().onComplete(context.asyncAssertSuccess(closed -> async.complete()));
+        });
+    }
+
+    @Test
+    public void testQueueConfigPriorityDecidesPerSetting(TestContext context) {
+        Async async = context.async();
+        Vertx vertx = Vertx.vertx();
+        QueueConfigurationProvider.provider(vertx, List.of(), 1_000).get().onComplete(event -> {
+            QueueConfigurationProvider provider = event.result();
+
+            // global default limit, default priority 50
+            provider.updateQueueConfiguration("global", new JsonObject()
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_PATTERN, ".*")
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_MAX_QUEUE_PATROL_LIMIT, 1000)
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_MAX_QUEUE_ENTRIES, 10));
+            // more specific, higher priority, overrides only the patrol limit
+            provider.updateQueueConfiguration("special", new JsonObject()
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_PATTERN, "special.*")
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_PRIORITY, 80)
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_MAX_QUEUE_PATROL_LIMIT, 5000));
+
+            context.assertEquals(5000L, provider.findEnqueuePatrolConfig("special-q"));
+            // the higher priority config doesn't define maxQueueEntries, so the global one still applies
+            context.assertEquals(10, provider.findMaxQueueEntriesConfig("special-q"));
+            context.assertEquals(1000L, provider.findEnqueuePatrolConfig("other-q"));
+            context.assertEquals("special.*", provider.findQueueConfiguration("special-q").getPattern());
+
+            // lowering the priority below the global one lets the global limit win
+            provider.updateQueueConfiguration("special", new JsonObject()
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_PATTERN, "special.*")
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_PRIORITY, 10));
+            context.assertEquals(1000L, provider.findEnqueuePatrolConfig("special-q"));
+            context.assertEquals(".*", provider.findQueueConfiguration("special-q").getPattern());
+            vertx.close().onComplete(context.asyncAssertSuccess(closed -> async.complete()));
+        });
+    }
+
+    @Test
+    public void testQueueConfigSamePriorityTieBrokenByName(TestContext context) {
+        Async async = context.async();
+        Vertx vertx = Vertx.vertx();
+        QueueConfigurationProvider.provider(vertx, List.of(), 1_000).get().onComplete(event -> {
+            QueueConfigurationProvider provider = event.result();
+            // inserted in reverse order, "a-config" must still win
+            provider.updateQueueConfiguration("z-config", new JsonObject()
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_PATTERN, "tie.*")
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_MAX_QUEUE_PATROL_LIMIT, 2));
+            provider.updateQueueConfiguration("a-config", new JsonObject()
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_PATTERN, "tie.*")
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_MAX_QUEUE_PATROL_LIMIT, 1));
+            context.assertEquals(1L, provider.findEnqueuePatrolConfig("tie-q"));
+            vertx.close().onComplete(context.asyncAssertSuccess(closed -> async.complete()));
+        });
+    }
+
+    @Test
+    public void testQueueConfigInvalidPriorityRejected(TestContext context) {
+        Async async = context.async();
+        Vertx vertx = Vertx.vertx();
+        QueueConfigurationProvider.provider(vertx, List.of(), 1_000).get().onComplete(event -> {
+            QueueConfigurationProvider provider = event.result();
+            provider.updateQueueConfiguration("bad", new JsonObject()
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_PATTERN, "bad.*")
+                    .put(RedisquesAPI.PER_QUEUE_CONFIG_MAX_QUEUE_ENTRIES, 5));
+            try {
+                provider.updateQueueConfiguration("bad", new JsonObject()
+                        .put(RedisquesAPI.PER_QUEUE_CONFIG_PATTERN, "bad.*")
+                        .put(RedisquesAPI.PER_QUEUE_CONFIG_MAX_QUEUE_ENTRIES, 9)
+                        .put(RedisquesAPI.PER_QUEUE_CONFIG_PRIORITY, 101));
+                context.fail("expected IllegalArgumentException");
+            } catch (IllegalArgumentException expected) {
+                // ok
+            }
+            // the rejected update must not be partially applied
+            context.assertEquals(5, provider.getQueueConfiguration("bad").getMaxQueueEntries());
+            context.assertEquals(5, provider.findMaxQueueEntriesConfig("bad-q"));
+            context.assertEquals(QueueConfiguration.DEFAULT_PRIORITY, provider.getQueueConfiguration("bad").getPriority());
+            vertx.close().onComplete(context.asyncAssertSuccess(closed -> async.complete()));
+        });
+    }
+
     private QueueConfiguration createQueueConfiguration(String pattern) {
         QueueConfiguration queueConfiguration = new QueueConfiguration(pattern);
         queueConfiguration.withEnqueueDelayMillisPerSize(99).withMaxQueueEntries(12).withEnqueueMaxDelayMillis(33).withRetryIntervals(1, 2, 3);
