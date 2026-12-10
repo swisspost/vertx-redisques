@@ -9,6 +9,10 @@ import java.util.regex.Pattern;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class QueueConfiguration {
 
+    public static final int MIN_PRIORITY = 0;
+    public static final int MAX_PRIORITY = 100;
+    public static final int DEFAULT_PRIORITY = 50;
+
     /**
      * This configuration applies to queues with names matching this RegEx
      */
@@ -75,6 +79,12 @@ public class QueueConfiguration {
     private long configExpireTimeout = 0l;
 
     /**
+     * Precedence of this configuration (0-100) when several configurations match the same queue and define
+     * the same setting. The highest priority wins, ties are broken by config name. Default is 50.
+     */
+    private int priority = DEFAULT_PRIORITY;
+
+    /**
      * When this configuration was created or updated
      */
     private long lastRegisterTime = 0l;
@@ -139,6 +149,10 @@ public class QueueConfiguration {
         return configExpireTimeout;
     }
 
+    public int getPriority() {
+        return priority;
+    }
+
     public long getLastRegisterTime() {
         return lastRegisterTime;
     }
@@ -149,7 +163,9 @@ public class QueueConfiguration {
     }
 
     public static QueueConfiguration fromJsonObject(JsonObject jsonObject) {
-        return jsonObject.mapTo(QueueConfiguration.class);
+        QueueConfiguration queueConfiguration = jsonObject.mapTo(QueueConfiguration.class);
+        // Jackson sets the field directly, so apply the same range check as withPriority
+        return queueConfiguration.withPriority(queueConfiguration.getPriority());
     }
 
     /**
@@ -290,6 +306,21 @@ public class QueueConfiguration {
             throw new IllegalArgumentException("configExpireTimeout must be >=0 but is " + configExpireTimeout);
         }
         this.configExpireTimeout = configExpireTimeout;
+        return this;
+    }
+
+    /**
+     * set the priority of this configuration, used when several configurations match the same queue.
+     * Higher value wins.
+     *
+     * @param priority value between {@link #MIN_PRIORITY} and {@link #MAX_PRIORITY}
+     * @return
+     */
+    public QueueConfiguration withPriority(int priority) {
+        if (priority < MIN_PRIORITY || priority > MAX_PRIORITY) {
+            throw new IllegalArgumentException("priority must be between " + MIN_PRIORITY + " and " + MAX_PRIORITY + " but is " + priority);
+        }
+        this.priority = priority;
         return this;
     }
 

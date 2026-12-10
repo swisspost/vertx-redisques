@@ -326,6 +326,13 @@ public class RedisquesAPITest {
     }
 
     @Test
+    public void testBuildStopOperationCarriesTimeout(TestContext context) {
+        JsonObject expected = buildExpectedJsonObject("stop",
+                new JsonObject().put(SHUTDOWN_TIMEOUT_MS, 12345L));
+        context.assertEquals(expected, buildStopOperation(12345L));
+    }
+
+    @Test
     public void testBuildSetPerQueueConfiguration(TestContext context) {
         JsonObject payload = new JsonObject();
         JsonArray jsonArray = new JsonArray();

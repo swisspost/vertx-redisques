@@ -435,9 +435,10 @@ public class QueueRegistryServiceTest extends AbstractTestCase {
         Async async = context.async();
         flushAll();
 
+        jedis.set(redisQues.getKeyspaceHelper().getConsumersPrefix() + "queue1-test-batchregistry", redisQues.getUid());
         jedis.set(redisQues.getKeyspaceHelper().getConsumersPrefix() + "queue2-test-batchregistry", "another-value");
+        jedis.set(redisQues.getKeyspaceHelper().getConsumersPrefix() + "queue4-test-batchregistry", redisQues.getUid());
         jedis.set(redisQues.getKeyspaceHelper().getConsumersPrefix() + "queue5-test-batchregistry", "another-value");
-        jedis.set(redisQues.getKeyspaceHelper().getConsumersPrefix() + "queue9-test-batchregistry", "another-value");
         QueueRegistryService queueRegistryService = redisQues.getQueueRegistryService();
         List<String> queueNames = new ArrayList<>();
         queueNames.add("queue1-test-batchregistry");
@@ -450,13 +451,13 @@ public class QueueRegistryServiceTest extends AbstractTestCase {
                 context.fail();
                 return;
             }
-            List<Response> result = event.result();
+            List<Boolean> result = event.result();
             context.assertEquals(queueNames.size(), result.size());
-            context.assertEquals(0, result.get(0).toInteger());
-            context.assertEquals(1, result.get(1).toInteger());
-            context.assertEquals(0, result.get(2).toInteger());
-            context.assertEquals(0, result.get(3).toInteger());
-            context.assertEquals(1, result.get(4).toInteger());
+            context.assertEquals(Boolean.TRUE, result.get(0));
+            context.assertEquals(Boolean.FALSE, result.get(1));
+            context.assertEquals(Boolean.FALSE, result.get(2));
+            context.assertEquals(Boolean.TRUE, result.get(3));
+            context.assertEquals(Boolean.FALSE, result.get(4));
             async.complete();
         });
     }
