@@ -728,10 +728,18 @@ Request Data
         "maximumItemInBatchDispatch": <Maximum queue items allowed in a batch request (optional).>,
         "minimumItemInBatchDispatch": <Minimum queue items required to do a batch (optional)>,
         "maxBatchItemDispatchWaitTimeout": <Maximum number of seconds to wait for the queue to reach the minimum required number of items before dispatching, even if the minimum is not reached (optional)>,
-        "configExpireTimeout": <config live time in seconds, after timeout the config will be removed (optional)>
+        "configExpireTimeout": <config live time in seconds, after timeout the config will be removed (optional)>,
+        "priority": <precedence 0-100 when several configs match the same queue, default 50 (optional)>
     }
 }
 ```
+
+Each config is stored under its `configName`, so several configs may share the same pattern. When more than one config matches a queue, every setting is resolved independently: among the matching configs that define the setting, the one with the highest `priority` wins; ties are broken by `configName` (alphabetical). A config that does not define a setting never hides that setting from a lower-priority config.
+
+Notes on the tie-break:
+* `configName` values are compared as plain strings (case-sensitive, character by character): uppercase sorts before lowercase (`Z-config` wins over `a-config`) and digits are not compared numerically (`config10` wins over `config2`).
+* Static configs from the `queueConfigurations` module configuration have no `configName`; their `pattern` is used as the name, also for the tie-break.
+* If the outcome matters, give the configs distinct priorities instead of relying on the name order.
 
 Response Data
 ```
@@ -761,7 +769,8 @@ Response Data (Empty configName, will return all configs)
         "enqueueDelayFactorMillis":0.0,
         "enqueueMaxDelayMillis":0,
         "maxQueueEntries":0,
-        "enqueuePatrolLimit":0
+        "enqueuePatrolLimit":0,
+        "priority":50
     }, 
     "queues-20s-fix-delay":
     {
@@ -770,7 +779,8 @@ Response Data (Empty configName, will return all configs)
         "enqueueDelayFactorMillis":0.0,
         "enqueueMaxDelayMillis":0,
         "maxQueueEntries":0,
-        "enqueuePatrolLimit":0
+        "enqueuePatrolLimit":0,
+        "priority":50
     }, 
     .
     .
@@ -787,7 +797,8 @@ Response Data (with a exist configName)
         "enqueueDelayFactorMillis":0.0,
         "enqueueMaxDelayMillis":0,
         "maxQueueEntries":0,
-        "enqueuePatrolLimit":0
+        "enqueuePatrolLimit":0,
+        "priority":50
     }
 }
 ```
@@ -938,7 +949,8 @@ The result will be a json object with the configuration values like the example 
     "retryIntervals": [2, 7, 12, 17, 22, 27, 32, 37, 42, 47, 52],
     "enqueueDelayFactorMillis": 0.0,
     "enqueueMaxDelayMillis": 0,
-    "maxQueueEntries": 10
+    "maxQueueEntries": 10,
+    "priority": 50
   }],
   "enableQueueNameDecoding": true,
   "maxPoolSize": 200,
