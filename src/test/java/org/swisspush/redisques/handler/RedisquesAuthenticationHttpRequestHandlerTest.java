@@ -63,7 +63,7 @@ public class RedisquesAuthenticationHttpRequestHandlerTest extends AbstractTestC
                 .build();
 
         redisQues.disableMigrationTool();
-        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             log.info("vert.x Deploy - " + redisQues.getClass().getSimpleName() + " was successful.");
             jedis = new Jedis("localhost", 6379, 5000);
@@ -75,8 +75,8 @@ public class RedisquesAuthenticationHttpRequestHandlerTest extends AbstractTestC
                     .statusCode(200)
                     .body("queuing", hasItems("locks/", "queues/", "monitor/", "configuration/"));
 
-            testVertx.undeploy(deploymentId, context.asyncAssertSuccess(Void -> {
-                testVertx.close(context.asyncAssertSuccess());
+            testVertx.undeploy(deploymentId).onComplete(context.asyncAssertSuccess(Void -> {
+                testVertx.close().onComplete(context.asyncAssertSuccess());
                 async.complete();
             }));
 
@@ -97,7 +97,7 @@ public class RedisquesAuthenticationHttpRequestHandlerTest extends AbstractTestC
                 .build();
 
         redisQues.disableMigrationTool();
-        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             log.info("vert.x Deploy - " + redisQues.getClass().getSimpleName() + " was successful.");
             jedis = new Jedis("localhost", 6379, 5000);
@@ -109,8 +109,8 @@ public class RedisquesAuthenticationHttpRequestHandlerTest extends AbstractTestC
                     .statusCode(500)
                     .body(containsString("HTTP API authentication is enabled but username and/or password is missing"));
 
-            testVertx.undeploy(deploymentId, context.asyncAssertSuccess(Void -> {
-                testVertx.close(context.asyncAssertSuccess());
+            testVertx.undeploy(deploymentId).onComplete(context.asyncAssertSuccess(Void -> {
+                testVertx.close().onComplete(context.asyncAssertSuccess());
                 async.complete();
             }));
 
@@ -131,7 +131,7 @@ public class RedisquesAuthenticationHttpRequestHandlerTest extends AbstractTestC
                 .build();
 
         redisQues.disableMigrationTool();
-        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             log.info("vert.x Deploy - " + redisQues.getClass().getSimpleName() + " was successful.");
             jedis = new Jedis("localhost", 6379, 5000);
@@ -143,8 +143,8 @@ public class RedisquesAuthenticationHttpRequestHandlerTest extends AbstractTestC
                     .statusCode(500)
                     .body(containsString("HTTP API authentication is enabled but username and/or password is missing"));
 
-            testVertx.undeploy(deploymentId, context.asyncAssertSuccess(Void -> {
-                testVertx.close(context.asyncAssertSuccess());
+            testVertx.undeploy(deploymentId).onComplete(context.asyncAssertSuccess(Void -> {
+                testVertx.close().onComplete(context.asyncAssertSuccess());
                 async.complete();
             }));
 
@@ -165,7 +165,7 @@ public class RedisquesAuthenticationHttpRequestHandlerTest extends AbstractTestC
                 .build();
 
         redisQues.disableMigrationTool();
-        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             log.info("vert.x Deploy - " + redisQues.getClass().getSimpleName() + " was successful.");
             jedis = new Jedis("localhost", 6379, 5000);
@@ -177,8 +177,8 @@ public class RedisquesAuthenticationHttpRequestHandlerTest extends AbstractTestC
                     .statusCode(500)
                     .body(containsString("HTTP API authentication is enabled but username and/or password is missing"));
 
-            testVertx.undeploy(deploymentId, context.asyncAssertSuccess(Void -> {
-                testVertx.close(context.asyncAssertSuccess());
+            testVertx.undeploy(deploymentId).onComplete(context.asyncAssertSuccess(Void -> {
+                testVertx.close().onComplete(context.asyncAssertSuccess());
                 async.complete();
             }));
 
@@ -199,7 +199,7 @@ public class RedisquesAuthenticationHttpRequestHandlerTest extends AbstractTestC
                 .build();
 
         redisQues.disableMigrationTool();
-        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             log.info("vert.x Deploy - " + redisQues.getClass().getSimpleName() + " was successful.");
             jedis = new Jedis("localhost", 6379, 5000);
@@ -211,8 +211,8 @@ public class RedisquesAuthenticationHttpRequestHandlerTest extends AbstractTestC
                     .statusCode(500)
                     .body(containsString("HTTP API authentication is enabled but username and/or password is missing"));
 
-            testVertx.undeploy(deploymentId, context.asyncAssertSuccess(Void -> {
-                testVertx.close(context.asyncAssertSuccess());
+            testVertx.undeploy(deploymentId).onComplete(context.asyncAssertSuccess(Void -> {
+                testVertx.close().onComplete(context.asyncAssertSuccess());
                 async.complete();
             }));
 
@@ -233,7 +233,7 @@ public class RedisquesAuthenticationHttpRequestHandlerTest extends AbstractTestC
                 .build();
 
         redisQues.disableMigrationTool();
-        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             log.info("vert.x Deploy - " + redisQues.getClass().getSimpleName() + " was successful.");
             jedis = new Jedis("localhost", 6379, 5000);
@@ -257,8 +257,8 @@ public class RedisquesAuthenticationHttpRequestHandlerTest extends AbstractTestC
                     .statusCode(200)
                     .body("queuing", hasItems("locks/", "queues/", "monitor/", "configuration/"));
 
-            testVertx.undeploy(deploymentId, context.asyncAssertSuccess(Void -> {
-                testVertx.close(context.asyncAssertSuccess());
+            testVertx.undeploy(deploymentId).onComplete(context.asyncAssertSuccess(Void -> {
+                testVertx.close().onComplete(context.asyncAssertSuccess());
                 async.complete();
             }));
 

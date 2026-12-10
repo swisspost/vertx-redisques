@@ -23,7 +23,7 @@ public class RedisQuesRunner {
                 .redisReadyCheckIntervalMs(5000)
                 .build().asJsonObject();
 
-        Vertx.vertx().deployVerticle(new RedisQues(), new DeploymentOptions().setConfig(configuration),
-                event -> LoggerFactory.getLogger(RedisQues.class).info("vertx-redisques started"));
+        Vertx.vertx().deployVerticle(new RedisQues(), new DeploymentOptions().setConfig(configuration))
+                .onComplete(event -> LoggerFactory.getLogger(RedisQues.class).info("vertx-redisques started"));
     }
 }

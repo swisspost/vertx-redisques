@@ -43,9 +43,9 @@ public class MessageConsumerManagerTest {
         String address = address();
 
         MessageConsumer<String> consumer = manager.consumer(address, message -> message.reply("pong"));
-        consumer.completionHandler(context.asyncAssertSuccess(event -> {
+        consumer.completion().onComplete(context.asyncAssertSuccess(event -> {
             context.assertEquals(1, manager.size());
-            vertx.eventBus().<String>request(address, "ping", context.asyncAssertSuccess(reply -> {
+            vertx.eventBus().<String>request(address, "ping").onComplete(context.asyncAssertSuccess(reply -> {
                 context.assertEquals("pong", reply.body());
                 async.complete();
             }));
@@ -59,10 +59,10 @@ public class MessageConsumerManagerTest {
         MessageConsumer<String> consumer = vertx.eventBus().consumer(address, message -> message.reply("managed"));
 
         MessageConsumer<String> managedConsumer = manager.manage(consumer);
-        consumer.completionHandler(context.asyncAssertSuccess(event -> {
+        consumer.completion().onComplete(context.asyncAssertSuccess(event -> {
             context.assertTrue(consumer == managedConsumer);
             context.assertEquals(1, manager.size());
-            vertx.eventBus().<String>request(address, "ping", context.asyncAssertSuccess(reply -> {
+            vertx.eventBus().<String>request(address, "ping").onComplete(context.asyncAssertSuccess(reply -> {
                 context.assertEquals("managed", reply.body());
                 async.complete();
             }));
@@ -75,7 +75,7 @@ public class MessageConsumerManagerTest {
         String address = address();
         MessageConsumer<String> consumer = manager.consumer(address, message -> message.reply("pong"));
 
-        consumer.completionHandler(context.asyncAssertSuccess(event -> manager.unregister(consumer)
+        consumer.completion().onComplete(context.asyncAssertSuccess(event -> manager.unregister(consumer)
                 .onComplete(context.asyncAssertSuccess(unregistered -> {
                     context.assertEquals(0, manager.size());
                     context.assertFalse(consumer.isRegistered());
@@ -153,7 +153,7 @@ public class MessageConsumerManagerTest {
 
     private void assertNoConsumer(TestContext context, String address, Async async) {
         DeliveryOptions deliveryOptions = new DeliveryOptions().setSendTimeout(100);
-        vertx.eventBus().request(address, "ping", deliveryOptions, context.asyncAssertFailure(cause -> {
+        vertx.eventBus().request(address, "ping", deliveryOptions).onComplete(context.asyncAssertFailure(cause -> {
             context.assertTrue(cause instanceof ReplyException);
             context.assertEquals(ReplyFailure.NO_HANDLERS, ((ReplyException) cause).failureType());
             async.complete();
@@ -162,7 +162,7 @@ public class MessageConsumerManagerTest {
 
     private Future<Void> registrationFuture(MessageConsumer<?> consumer) {
         Promise<Void> promise = Promise.promise();
-        consumer.completionHandler(event -> {
+        consumer.completion().onComplete(event -> {
             if (event.succeeded()) {
                 promise.complete();
             } else {

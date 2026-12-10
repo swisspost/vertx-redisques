@@ -23,6 +23,7 @@ import org.swisspush.redisques.util.*;
 import redis.clients.jedis.Jedis;
 
 import java.util.*;
+import java.util.function.Supplier;
 
 import static org.mockito.Mockito.when;
 import static org.swisspush.redisques.queue.KeyspaceHelper.QUEUE_STATE_COUNT_KEY;
@@ -82,7 +83,7 @@ public class MetricsCollectorTest extends AbstractTestCase {
                 meterRegistry, lock, 10);
 
         redisQues.disableMigrationTool();
-        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             log.info("vert.x Deploy - {} was successful.", redisQues.getClass().getSimpleName());
             jedis = new Jedis("localhost", 6379, 5000);
@@ -91,7 +92,7 @@ public class MetricsCollectorTest extends AbstractTestCase {
 
     @After
     public void tearDown(TestContext context) {
-        vertx.close(context.asyncAssertSuccess());
+        vertx.close().onComplete(context.asyncAssertSuccess());
     }
 
     @Test
@@ -139,19 +140,12 @@ public class MetricsCollectorTest extends AbstractTestCase {
 
                     eventBusSend(buildEnqueueOperation("queueEnqueue2", "testItem3"), messageEnqueue3 -> {
                         context.assertEquals(OK, messageEnqueue3.result().body().getString(STATUS));
-                        try {
-                            Thread.sleep(2000);
-                        } catch (InterruptedException e) {
-                            throw new RuntimeException(e);
-                        }
                         when(lock.acquireLock(Mockito.anyString(), Mockito.anyString(), Mockito.anyLong())).thenReturn(Future.succeededFuture(true));
-                        metricsCollector.updateActiveQueuesCount().onComplete(event -> {
-                            context.assertEquals(2.0, getActiveQueuesCountGauge().value());
-                            metricsCollector.updateMaxQueueSize().onComplete(maxQueueSizeEvent -> {
-                                context.assertEquals(3.0, getMaxQueueSizeGauge().value());
-                                async.complete();
-                            });
-                        });
+                        // statistics may need some time to reflect the enqueued items, so poll instead of a fixed sleep
+                        awaitGauge(context, metricsCollector::updateActiveQueuesCount, () -> getActiveQueuesCountGauge().value(), 2.0,
+                                System.currentTimeMillis() + 4_000,
+                                () -> awaitGauge(context, metricsCollector::updateMaxQueueSize, () -> getMaxQueueSizeGauge().value(), 3.0,
+                                        System.currentTimeMillis() + 4_000, async::complete));
                     });
                 });
             });
@@ -207,6 +201,20 @@ public class MetricsCollectorTest extends AbstractTestCase {
                 });
             });
 
+        });
+    }
+
+    private void awaitGauge(TestContext context, Supplier<Future<Void>> update, Supplier<Double> gauge, double expected,
+                            long deadline, Runnable onSuccess) {
+        update.get().onComplete(event -> {
+            double actual = gauge.get();
+            if (actual == expected) {
+                onSuccess.run();
+            } else if (System.currentTimeMillis() > deadline) {
+                context.fail("Not equals : " + expected + " != " + actual);
+            } else {
+                vertx.setTimer(100, t -> awaitGauge(context, update, gauge, expected, deadline, onSuccess));
+            }
         });
     }
 

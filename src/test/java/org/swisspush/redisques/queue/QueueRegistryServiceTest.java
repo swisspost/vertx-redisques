@@ -89,7 +89,7 @@ public class QueueRegistryServiceTest extends AbstractTestCase {
                 .build();
 
         redisQues.disableMigrationTool();
-        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             log.info("vert.x Deploy - {} was successful.", redisQues.getClass().getSimpleName());
             jedis = new Jedis("localhost", 6379, 5000);
@@ -99,7 +99,7 @@ public class QueueRegistryServiceTest extends AbstractTestCase {
 
     @After
     public void tearDown(TestContext context) {
-        vertx.close(context.asyncAssertSuccess());
+        vertx.close().onComplete(context.asyncAssertSuccess());
     }
 
     private void waitMillis(long millis) {
@@ -233,7 +233,7 @@ public class QueueRegistryServiceTest extends AbstractTestCase {
         Promise<Void> notification = Promise.promise();
         MessageConsumer<Object> consumer = vertx.eventBus().consumer(consumerId);
         consumer.handler(event -> notification.tryComplete());
-        consumer.completionHandler(context.asyncAssertSuccess(registered -> {
+        consumer.completion().onComplete(context.asyncAssertSuccess(registered -> {
             jedis.set(redisQues.getKeyspaceHelper().getConsumersPrefix() + queueName, consumerId);
             queueRegistryService.updateConsumerIdAndRemoveExpired(consumerId, FAKE_CONSUMER_LIVE_TIME_MS)
                     .onComplete(context.asyncAssertSuccess(updated -> {
@@ -278,7 +278,7 @@ public class QueueRegistryServiceTest extends AbstractTestCase {
 
     private void unregisterFakeConsumer(TestContext context, Async async, QueueRegistryService queueRegistryService,
                                         FakeConsumer fakeConsumer, Runnable continuation) {
-        fakeConsumer.consumer.unregister(context.asyncAssertSuccess(unregistered -> {
+        fakeConsumer.consumer.unregister().onComplete(context.asyncAssertSuccess(unregistered -> {
             jedis.zrem(redisQues.getKeyspaceHelper().getAliveConsumersKey(), fakeConsumer.id);
             queueRegistryService.getAllValidConsumerIds(FAKE_CONSUMER_LIVE_TIME_MS)
                     .onComplete(context.asyncAssertSuccess(validConsumers -> {

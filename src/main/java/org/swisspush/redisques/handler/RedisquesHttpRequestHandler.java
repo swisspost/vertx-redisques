@@ -92,7 +92,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
                         .setMaxHeaderSize(modConfig.getHttpRequestHandlerMaxHeaderSize())
                         .setMaxInitialLineLength(modConfig.getHttpRequestHandlerMaxInitialLineLength());
 
-                vertx.createHttpServer(options).requestHandler(handler).listen(modConfig.getHttpRequestHandlerPort(), result -> {
+                vertx.createHttpServer(options).requestHandler(handler).listen(modConfig.getHttpRequestHandlerPort()).onComplete(result -> {
                     if (result.succeeded()) {
                         log.info("Successfully started http request handler on port {}", modConfig.getHttpRequestHandlerPort());
                     } else {
@@ -289,8 +289,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
                 queue -> ctx.request().bodyHandler(buffer -> {
                     try {
                         String strBuffer = encodePayload(buffer.toString());
-                        eventBus.request(redisquesAddress, buildEnqueueOrLockedEnqueueOperation(queue, strBuffer, ctx.request()),
-                                (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                        eventBus.<JsonObject>request(redisquesAddress, buildEnqueueOrLockedEnqueueOperation(queue, strBuffer, ctx.request())).onComplete(reply -> {
                                     if (reply.failed()) {
                                         log.warn("Received failed message for enqueueOrLockedEnqueue. But will continue anyway", reply.cause());
                                         // We should respond with 'HTTP 5xx' here. But we don't, to keep backward compatibility.
@@ -315,7 +314,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
 
     private void getAllLocks(RoutingContext ctx) {
         String filter = ctx.request().params().get(FILTER);
-        eventBus.request(redisquesAddress, buildGetAllLocksOperation(filter), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+        eventBus.<JsonObject>request(redisquesAddress, buildGetAllLocksOperation(filter)).onComplete(reply -> {
             if (reply.failed()) {
                 log.warn("Received failed message for getAllLocksOperation", exceptionFactory.newException(reply.cause()));
                 respondWith(StatusCode.INTERNAL_SERVER_ERROR, reply.cause().getMessage(), ctx.request());
@@ -341,8 +340,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
 
     private void addLock(RoutingContext ctx) {
         decodedQueueNameOrRespondWithBadRequest(ctx, lastPart(ctx.request().path())).ifPresent(
-                queue -> eventBus.request(redisquesAddress, buildPutLockOperation(queue, extractUser(ctx.request())),
-                        (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                queue -> eventBus.<JsonObject>request(redisquesAddress, buildPutLockOperation(queue, extractUser(ctx.request()))).onComplete(reply -> {
                             if (reply.failed()) {
                                 String error = "Received failed message for addLockOperation";
                                 log.warn(error, exceptionFactory.newException(reply.cause()));
@@ -356,7 +354,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
 
     private void getSingleLock(RoutingContext ctx) {
         decodedQueueNameOrRespondWithBadRequest(ctx, lastPart(ctx.request().path())).ifPresent(
-                queue -> eventBus.request(redisquesAddress, buildGetLockOperation(queue), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                queue -> eventBus.<JsonObject>request(redisquesAddress, buildGetLockOperation(queue)).onComplete(reply -> {
                     final HttpServerResponse response = ctx.response();
                     if (reply.failed()) {
                         String error = "Received failed message for getSingleLockOperation";
@@ -390,8 +388,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
 
     private void deleteSingleLock(RoutingContext ctx) {
         decodedQueueNameOrRespondWithBadRequest(ctx, lastPart(ctx.request().path())).ifPresent(
-                queue -> eventBus.request(redisquesAddress, buildDeleteLockOperation(queue),
-                        (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                queue -> eventBus.<JsonObject>request(redisquesAddress, buildDeleteLockOperation(queue)).onComplete(reply -> {
                             if (reply.failed()) {
                                 String error = "Received failed message for deleteSingleLockOperation";
                                 log.warn(error, exceptionFactory.newException(reply.cause()));
@@ -403,7 +400,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
     }
 
     private void deleteAllLocks(RoutingContext ctx) {
-        eventBus.request(redisquesAddress, buildDeleteAllLocksOperation(), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+        eventBus.<JsonObject>request(redisquesAddress, buildDeleteAllLocksOperation()).onComplete(reply -> {
             if (reply.succeeded() && OK.equals(reply.result().body().getString(STATUS))) {
                 JsonObject result = new JsonObject();
                 result.put(DELETED, reply.result().body().getLong(VALUE));
@@ -435,7 +432,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
     }
 
     private void bulkDeleteLocks(RoutingContext ctx, JsonArray locks) {
-        eventBus.request(redisquesAddress, buildBulkDeleteLocksOperation(locks), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+        eventBus.<JsonObject>request(redisquesAddress, buildBulkDeleteLocksOperation(locks)).onComplete(reply -> {
             if (reply.succeeded() && OK.equals(reply.result().body().getString(STATUS))) {
                 JsonObject result = new JsonObject();
                 result.put(DELETED, reply.result().body().getLong(VALUE));
@@ -452,8 +449,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
     }
 
     private void bulkPutLocks(RoutingContext ctx, JsonArray locks) {
-        eventBus.request(redisquesAddress, buildBulkPutLocksOperation(locks, extractUser(ctx.request())),
-                (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+        eventBus.<JsonObject>request(redisquesAddress, buildBulkPutLocksOperation(locks, extractUser(ctx.request()))).onComplete(reply -> {
                     if (reply.failed()) {
                         log.warn("Problem while bulkPutLocks", reply.cause());
                         // Continue, only to keep backward compatibility.
@@ -474,8 +470,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
 
     private void getQueueItemsCount(RoutingContext ctx) {
         decodedQueueNameOrRespondWithBadRequest(ctx, lastPart(ctx.request().path())).ifPresent(queue ->
-                eventBus.request(redisquesAddress, buildGetQueueItemsCountOperation(queue),
-                        (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                eventBus.<JsonObject>request(redisquesAddress, buildGetQueueItemsCountOperation(queue)).onComplete(reply -> {
                             if (reply.failed()) {
                                 log.warn("Failed to getQueueItemsCount", reply.cause());
                                 // Continue, only to keep backward compatibility.
@@ -492,8 +487,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
     }
 
     private void getConfiguration(RoutingContext ctx) {
-        eventBus.request(redisquesAddress, buildGetConfigurationOperation(),
-                (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+        eventBus.<JsonObject>request(redisquesAddress, buildGetConfigurationOperation()).onComplete(reply -> {
                     if (reply.failed()) {
                         log.warn("Failed to getConfiguration.", reply.cause());
                         // Continue, only to keep backward compatibility.
@@ -512,8 +506,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
         ctx.request().bodyHandler((Buffer buffer) -> {
             try {
                 JsonObject configurationValues = new JsonObject(buffer.toString());
-                eventBus.request(redisquesAddress, buildSetConfigurationOperation(configurationValues),
-                        (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                eventBus.<JsonObject>request(redisquesAddress, buildSetConfigurationOperation(configurationValues)).onComplete(reply -> {
                             if (reply.failed()) {
                                 log.error("Failed to setConfiguration.", reply.cause());
                                 respondWith(StatusCode.INTERNAL_SERVER_ERROR, reply.cause().getMessage(), ctx.request());
@@ -660,7 +653,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
 
     private void getQueuesCount(RoutingContext ctx) {
         String filter = ctx.request().params().get(FILTER);
-        eventBus.request(redisquesAddress, buildGetQueuesCountOperation(filter), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+        eventBus.<JsonObject>request(redisquesAddress, buildGetQueuesCountOperation(filter)).onComplete(reply -> {
             if (reply.failed()) log.warn("TODO error handling", reply.cause());
             if (reply.succeeded() && OK.equals(reply.result().body().getString(STATUS))) {
                 JsonObject result = new JsonObject();
@@ -680,7 +673,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
 
     private void listQueues(RoutingContext ctx) {
         String filter = ctx.request().params().get(FILTER);
-        eventBus.request(redisquesAddress, buildGetQueuesOperation(filter), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+        eventBus.<JsonObject>request(redisquesAddress, buildGetQueuesOperation(filter)).onComplete(reply -> {
             if (reply.failed()) log.warn("TODO error handling", reply.cause());
             if (reply.succeeded() && OK.equals(reply.result().body().getString(STATUS))) {
                 jsonResponse(ctx.response(), reply.result().body().getJsonObject(VALUE));
@@ -710,7 +703,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
             if (ctx.request() != null && ctx.request().params().contains(LIMIT)) {
                 limitParam = ctx.request().params().get(LIMIT);
             }
-            eventBus.request(redisquesAddress, buildGetQueueItemsOperation(queue, limitParam), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+            eventBus.<JsonObject>request(redisquesAddress, buildGetQueueItemsOperation(queue, limitParam)).onComplete(reply -> {
                 if (reply.failed()) {
                     log.error("Received failed message for listQueueItemsOperation", exceptionFactory.newException(reply.cause()));
                     respondWith(StatusCode.INTERNAL_SERVER_ERROR, ctx.request());
@@ -740,8 +733,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
                 queue -> ctx.request().bodyHandler(buffer -> {
                     try {
                         String strBuffer = encodePayload(buffer.toString());
-                        eventBus.request(redisquesAddress, buildAddQueueItemOperation(queue, strBuffer),
-                                (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                        eventBus.<JsonObject>request(redisquesAddress, buildAddQueueItemOperation(queue, strBuffer)).onComplete(reply -> {
                                     if (reply.failed()) {
                                         String error = "Received failed message for addQueueItemOperation";
                                         log.warn(error, exceptionFactory.newException(reply.cause()));
@@ -761,7 +753,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
         decodedQueueNameOrRespondWithBadRequest(ctx, lastPart(requestPath.substring(0, requestPath.length() - 2))).ifPresent(
                 queue -> {
                     final int index = Integer.parseInt(lastPart(requestPath));
-                    eventBus.request(redisquesAddress, buildGetQueueItemOperation(queue, index), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                    eventBus.<JsonObject>request(redisquesAddress, buildGetQueueItemOperation(queue, index)).onComplete(reply -> {
                         if (reply.failed()) {
                             String error = "Received failed message for getSingleQueueItemOperation";
                             log.warn(error, exceptionFactory.newException(reply.cause()));
@@ -790,8 +782,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
                     request.bodyHandler(buffer -> {
                         try {
                             String strBuffer = encodePayload(buffer.toString());
-                            eventBus.request(redisquesAddress, buildReplaceQueueItemOperation(queue, index, strBuffer),
-                                    (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                            eventBus.<JsonObject>request(redisquesAddress, buildReplaceQueueItemOperation(queue, index, strBuffer)).onComplete(reply -> {
                                         if (reply.failed()) {
                                             String error = "Received failed message for replaceSingleQueueItemOperation";
                                             log.warn(error, exceptionFactory.newException(reply.cause()));
@@ -814,8 +805,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
             final int index = Integer.parseInt(lastPart(request.path()));
 
             checkLocked(queue, request, event ->
-                    eventBus.request(redisquesAddress, buildDeleteQueueItemOperation(queue, index),
-                            (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                    eventBus.<JsonObject>request(redisquesAddress, buildDeleteQueueItemOperation(queue, index)).onComplete(reply -> {
                                 if (reply.failed()) {
                                     String error = "Received failed message for deleteQueueItemOperation";
                                     log.warn(error, exceptionFactory.newException(reply.cause()));
@@ -832,7 +822,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
         final HttpServerRequest request = ctx.request();
         boolean unlock = evaluateUrlParameterToBeEmptyOrTrue(UNLOCK_PARAM, request);
         final String queue = lastPart(request.path());
-        eventBus.request(redisquesAddress, buildDeleteAllQueueItemsOperation(queue, unlock), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+        eventBus.<JsonObject>request(redisquesAddress, buildDeleteAllQueueItemsOperation(queue, unlock)).onComplete(reply -> {
             if (reply.failed()) {
                 log.warn("Received failed message for deleteAllQueueItemsOperation", exceptionFactory.newException(reply.cause()));
                 respondWith(StatusCode.INTERNAL_SERVER_ERROR, "Error deleting all queue items of queue " + queue, request);
@@ -858,7 +848,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
                         respondWith(StatusCode.BAD_REQUEST, result.getErr(), request);
                         return;
                     }
-                    eventBus.request(redisquesAddress, buildBulkDeleteQueuesOperation(result.getOk()), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                    eventBus.<JsonObject>request(redisquesAddress, buildBulkDeleteQueuesOperation(result.getOk())).onComplete(reply -> {
                         if (reply.failed()) {
                             String error = "Failed to bulkDeleteQueues";
                             log.warn(error, exceptionFactory.newException(reply.cause()));
@@ -935,7 +925,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
 
     private void checkLocked(String queue, final HttpServerRequest request, final Handler<Void> handler) {
         request.pause();
-        eventBus.request(redisquesAddress, buildGetLockOperation(queue), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+        eventBus.<JsonObject>request(redisquesAddress, buildGetLockOperation(queue)).onComplete(reply -> {
             request.resume();
             if (reply.failed()) {
                 String error = "Received failed message for checkLocked operation";
@@ -1007,8 +997,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
         final boolean emptyQueues = evaluateUrlParameterToBeEmptyOrTrue(EMPTY_QUEUES_PARAM, ctx.request());
         final int limit = extractLimit(ctx);
         String filter = ctx.request().params().get(FILTER);
-        eventBus.request(redisquesAddress, buildGetQueuesStatisticsOperation(filter),
-                (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+        eventBus.<JsonObject>request(redisquesAddress, buildGetQueuesStatisticsOperation(filter)).onComplete(reply -> {
                     if (reply.succeeded() && OK.equals(reply.result().body().getString(STATUS))) {
                         JsonArray queuesArray = reply.result().body().getJsonArray(QUEUES);
                         if (queuesArray != null && !queuesArray.isEmpty()) {
@@ -1038,8 +1027,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
     }
 
     private void getQueuesSizeStatistics(RoutingContext ctx) {
-        eventBus.request(redisquesAddress, buildGetQueuesSizeStatisticsOperation(),
-                (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+        eventBus.<JsonObject>request(redisquesAddress, buildGetQueuesSizeStatisticsOperation()).onComplete(reply -> {
                     if (reply.succeeded() && OK.equals(reply.result().body().getString(STATUS))) {
                         JsonObject payload = reply.result().body().getJsonObject("payload");
                         jsonResponse(ctx.response(), payload);
@@ -1053,8 +1041,7 @@ public class RedisquesHttpRequestHandler implements Handler<HttpServerRequest> {
 
     private void getQueuesSpeed(RoutingContext ctx) {
         String filter = ctx.request().params().get(FILTER);
-        eventBus.request(redisquesAddress, buildGetQueuesSpeedOperation(filter),
-                (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+        eventBus.<JsonObject>request(redisquesAddress, buildGetQueuesSpeedOperation(filter)).onComplete(reply -> {
                     if (reply.succeeded() && reply.result().body().getString(RedisquesAPI.STATISTIC_QUEUE_SPEED) != null) {
                         long speed = reply.result().body().getLong(RedisquesAPI.STATISTIC_QUEUE_SPEED);
                         JsonObject resultObject = new JsonObject();
