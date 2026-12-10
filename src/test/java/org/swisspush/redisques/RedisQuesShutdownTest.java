@@ -313,10 +313,11 @@ public class RedisQuesShutdownTest {
     @Test
     public void shutdownWaitsForOwnedBackgroundStops() throws Exception {
         Promise<Void> memoryStop = Promise.promise();
+        Promise<Void> metricsStop = Promise.promise();
         DefaultMemoryUsageProvider ownedProvider = mock(DefaultMemoryUsageProvider.class);
         QueueMetrics metrics = mock(QueueMetrics.class);
         when(ownedProvider.stop()).thenReturn(memoryStop.future());
-        when(metrics.stop()).thenReturn(Future.succeededFuture());
+        when(metrics.stop()).thenReturn(metricsStop.future());
         when(registry.stop(any(ShutdownDeadline.class))).thenReturn(Future.succeededFuture());
         when(consumerManager.unregisterAll()).thenReturn(Future.succeededFuture());
         setField(RedisQues.class, redisQues, "ownedDefaultMemoryUsageProvider", ownedProvider);
@@ -324,12 +325,15 @@ public class RedisQuesShutdownTest {
 
         Future<Void> stop = redisQues.shutdown(2_000);
         verify(ownedProvider, timeout(3_000).times(1)).stop();
-        verify(metrics, times(1)).stop();
+        verify(metrics, timeout(3_000).times(1)).stop();
         assertFalse("shutdown waits for owned in-flight polling", stop.isComplete());
         memoryStop.complete();
+        assertFalse("shutdown waits for the owned metrics stop", stop.isComplete());
+        metricsStop.complete();
         awaitFuture(stop, "owned background stop completion");
         assertTrue(stop.succeeded());
         verify(ownedProvider, times(1)).stop();
+        verify(metrics, times(1)).stop();
     }
 
     @Test

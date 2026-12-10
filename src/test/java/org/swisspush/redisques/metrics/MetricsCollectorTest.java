@@ -37,6 +37,7 @@ public class MetricsCollectorTest extends AbstractTestCase {
 
     private RedisQues redisQues;
     private MeterRegistry meterRegistry;
+    private MeterRegistry collectorMeterRegistry;
     private MetricsCollector metricsCollector;
     private Lock lock;
 
@@ -68,6 +69,7 @@ public class MetricsCollectorTest extends AbstractTestCase {
 
         lock = Mockito.mock(Lock.class);
         meterRegistry = new SimpleMeterRegistry();
+        collectorMeterRegistry = new SimpleMeterRegistry();
         keyspaceHelper = Mockito.mock(KeyspaceHelper.class);
         redisQues = RedisQues.builder()
                 .withRedisquesRedisquesConfigurationProvider(new DefaultRedisquesConfigurationProvider(vertx, config))
@@ -78,8 +80,9 @@ public class MetricsCollectorTest extends AbstractTestCase {
         when(keyspaceHelper.getAddress()).thenReturn("redisques");
         when(keyspaceHelper.getMetricsCollectorAddress()).thenReturn( "redisques"  + "-" + redisQues.getUid() + "-" + QUEUE_STATE_COUNT_KEY);
         when(keyspaceHelper.getQueuesPrefix()).thenReturn("redisques:queues:");
+        when(keyspaceHelper.getLocksKey()).thenReturn("redisques:locks");
         metricsCollector = new MetricsCollector(vertx, keyspaceHelper, "foo",
-                meterRegistry, lock, 10);
+                collectorMeterRegistry, lock, 10);
 
         redisQues.disableMigrationTool();
         vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
@@ -112,8 +115,8 @@ public class MetricsCollectorTest extends AbstractTestCase {
                     }
                     when(lock.acquireLock(Mockito.anyString(), Mockito.anyString(), Mockito.anyLong())).thenReturn(Future.succeededFuture(true));
                     metricsCollector.updateMyQueuesStateCount().onComplete(event -> {
-                        context.assertEquals(3.0, getQueueReadySizeGauge().value());
-                        context.assertEquals(0.0, getQueueConsumingSizeGauge().value());
+                        context.assertEquals(0.0, getQueueReadySizeGauge().value());
+                        context.assertEquals(3.0, getQueueConsumingSizeGauge().value());
                         async.complete();
                     });
                 });
@@ -126,30 +129,37 @@ public class MetricsCollectorTest extends AbstractTestCase {
         Async async = context.async();
         flushAll();
         assertKeyCount(context, getQueuesRedisKeyPrefix(), 0);
+        jedis.hset(getLocksRedisKey(), "queueEnqueue", "test-lock");
 
-        // first queue having 1 item
+        // Keep a locked queue with exactly 3 items so the max-size monitor result is deterministic.
         eventBusSend(buildEnqueueOperation("queueEnqueue", "helloEnqueue"), message -> {
             context.assertEquals(OK, message.result().body().getString(STATUS));
+            eventBusSend(buildEnqueueOperation("queueEnqueue", "helloEnqueue2"), message1 -> {
+                context.assertEquals(OK, message1.result().body().getString(STATUS));
+                eventBusSend(buildEnqueueOperation("queueEnqueue", "helloEnqueue3"), message2 -> {
+                    context.assertEquals(OK, message2.result().body().getString(STATUS));
 
-            // first queue having 3 items
-            eventBusSend(buildEnqueueOperation("queueEnqueue2", "testItem1"), messageEnqueue -> {
-                context.assertEquals(OK, messageEnqueue.result().body().getString(STATUS));
-                eventBusSend(buildEnqueueOperation("queueEnqueue2", "testItem2"), messageEnqueue2 -> {
-                    context.assertEquals(OK, messageEnqueue2.result().body().getString(STATUS));
+                    // second queue having 3 items
+                    eventBusSend(buildEnqueueOperation("queueEnqueue2", "testItem1"), messageEnqueue -> {
+                        context.assertEquals(OK, messageEnqueue.result().body().getString(STATUS));
+                        eventBusSend(buildEnqueueOperation("queueEnqueue2", "testItem2"), messageEnqueue2 -> {
+                            context.assertEquals(OK, messageEnqueue2.result().body().getString(STATUS));
 
-                    eventBusSend(buildEnqueueOperation("queueEnqueue2", "testItem3"), messageEnqueue3 -> {
-                        context.assertEquals(OK, messageEnqueue3.result().body().getString(STATUS));
-                        try {
-                            Thread.sleep(2000);
-                        } catch (InterruptedException e) {
-                            throw new RuntimeException(e);
-                        }
-                        when(lock.acquireLock(Mockito.anyString(), Mockito.anyString(), Mockito.anyLong())).thenReturn(Future.succeededFuture(true));
-                        metricsCollector.updateActiveQueuesCount().onComplete(event -> {
-                            context.assertEquals(2.0, getActiveQueuesCountGauge().value());
-                            metricsCollector.updateMaxQueueSize().onComplete(maxQueueSizeEvent -> {
-                                context.assertEquals(3.0, getMaxQueueSizeGauge().value());
-                                async.complete();
+                            eventBusSend(buildEnqueueOperation("queueEnqueue2", "testItem3"), messageEnqueue3 -> {
+                                context.assertEquals(OK, messageEnqueue3.result().body().getString(STATUS));
+                                try {
+                                    Thread.sleep(2000);
+                                } catch (InterruptedException e) {
+                                    throw new RuntimeException(e);
+                                }
+                                when(lock.acquireLock(Mockito.anyString(), Mockito.anyString(), Mockito.anyLong())).thenReturn(Future.succeededFuture(true));
+                                metricsCollector.updateActiveQueuesCount().onComplete(event -> {
+                                    context.assertEquals(2.0, getActiveQueuesCountGauge().value());
+                                    metricsCollector.updateMaxQueueSize().onComplete(maxQueueSizeEvent -> {
+                                        context.assertEquals(3.0, getMaxQueueSizeGauge().value());
+                                        async.complete();
+                                    });
+                                });
                             });
                         });
                     });
@@ -211,18 +221,18 @@ public class MetricsCollectorTest extends AbstractTestCase {
     }
 
     private Gauge getActiveQueuesCountGauge(){
-        return meterRegistry.get(MetricMeter.ACTIVE_QUEUES.getId()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).gauge();
+        return collectorMeterRegistry.get(MetricMeter.ACTIVE_QUEUES.getId()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).gauge();
     }
 
     private Gauge getMaxQueueSizeGauge(){
-        return meterRegistry.get(MetricMeter.MAX_QUEUE_SIZE.getId()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).gauge();
+        return collectorMeterRegistry.get(MetricMeter.MAX_QUEUE_SIZE.getId()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).gauge();
     }
 
     private Gauge getQueueConsumingSizeGauge(){
-        return meterRegistry.get(MetricMeter.QUEUE_STATE_CONSUMING_SIZE.getId()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).gauge();
+        return collectorMeterRegistry.get(MetricMeter.QUEUE_STATE_CONSUMING_SIZE.getId()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).gauge();
     }
 
     private Gauge getQueueReadySizeGauge(){
-        return meterRegistry.get(MetricMeter.QUEUE_STATE_READY_SIZE.getId()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).gauge();
+        return collectorMeterRegistry.get(MetricMeter.QUEUE_STATE_READY_SIZE.getId()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).gauge();
     }
 }

@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -49,7 +50,7 @@ public class MetricsCollectorSharedRegistryTest {
 
         KeyspaceHelper keyspaceHelperA = keyspaceHelper("node-A");
         KeyspaceHelper keyspaceHelperB = keyspaceHelper("node-B");
-        List<Boolean> lockGrants = Arrays.asList(true, true, false, true);
+        List<Boolean> lockGrants = Arrays.asList(true, false, true);
         List<String> lockNames = new ArrayList<>();
         List<String> lockTokens = new ArrayList<>();
         AtomicInteger lockRequest = new AtomicInteger();
@@ -60,7 +61,7 @@ public class MetricsCollectorSharedRegistryTest {
             return Future.succeededFuture(lockGrants.get(lockRequest.getAndIncrement()));
         });
 
-        List<Long> returnedCounts = Arrays.asList(500L, 20000L, 20000L);
+        List<Long> returnedCounts = Arrays.asList(500L, 20000L);
         AtomicInteger countRequest = new AtomicInteger();
         doAnswer(invocation -> {
             Handler<AsyncResult<Message<JsonObject>>> replyHandler = invocation.getArgument(2);
@@ -78,30 +79,33 @@ public class MetricsCollectorSharedRegistryTest {
         Gauge exportedGauge = activeQueuesGauge(meterRegistry);
         assertEquals(1L, activeQueueMeterCount(meterRegistry));
 
-        MetricsCollector collectorB = new MetricsCollector(vertx, keyspaceHelperB, IDENTIFIER,
-                meterRegistry, lock, 10);
+        try {
+            new MetricsCollector(vertx, keyspaceHelperB, IDENTIFIER, meterRegistry, lock, 10);
+            fail("expected duplicate collector identity to fail");
+        } catch (IllegalStateException expected) {
+            assertTrue(expected.getMessage().contains("gauge already registered"));
+        }
         assertEquals(1L, activeQueueMeterCount(meterRegistry));
         assertSame(exportedGauge, activeQueuesGauge(meterRegistry));
+        assertEquals("rejected collector must not request queue updates", 0, countRequest.get());
+        assertEquals("rejected collector must not request locks", 0, lockRequest.get());
+        assertTrue(lockNames.isEmpty());
 
         await(collectorA.updateActiveQueuesCount());
         assertEquals(500.0, exportedGauge.value(), 0.0);
-
-        await(collectorB.updateActiveQueuesCount());
-        assertEquals(500.0, exportedGauge.value(), 0.0);
-        assertEquals("Collector B must complete its successful count request", 2, countRequest.get());
+        assertEquals("original collector must complete its successful count request", 1, countRequest.get());
 
         await(collectorA.updateActiveQueuesCount());
         assertEquals(500.0, exportedGauge.value(), 0.0);
-        assertEquals("A denied lock must not request the queue count", 2, countRequest.get());
+        assertEquals("A denied lock must not request the queue count", 1, countRequest.get());
 
         await(collectorA.updateActiveQueuesCount());
         assertEquals(20000.0, exportedGauge.value(), 0.0);
-        assertEquals(3, countRequest.get());
+        assertEquals(2, countRequest.get());
 
-        assertEquals(4, lockNames.size());
+        assertEquals(3, lockNames.size());
         assertTrue(lockNames.stream().allMatch(lockNames.get(0)::equals));
-        assertTrue(lockTokens.get(0).startsWith("node-A_"));
-        assertTrue(lockTokens.get(1).startsWith("node-B_"));
+        assertTrue(lockTokens.stream().allMatch(token -> token.startsWith("node-A_")));
     }
 
     private static KeyspaceHelper keyspaceHelper(String uid) {
