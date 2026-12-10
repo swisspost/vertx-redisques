@@ -142,9 +142,9 @@ public class QueueMetrics {
             String metricsIdentifier = cfg.getMicrometerMetricsIdentifier();
             if (metricsIdentifier == null || metricsIdentifier.isEmpty()) metricsIdentifier = "default";
             int metricRefreshPeriod = cfg.getMetricRefreshPeriod();
-            metricsParticipant = SharedMetricsOwner.join(vertx, keyspaceHelper, metricsIdentifier, meterRegistry, lock, metricRefreshPeriod);
             dequeueCounter = Counter.builder(MetricMeter.DEQUEUE.getId())
                     .description(MetricMeter.DEQUEUE.getDescription()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).register(meterRegistry);
+            metricsParticipant = SharedMetricsOwner.join(vertx, keyspaceHelper, metricsIdentifier, meterRegistry, lock, metricRefreshPeriod);
         }
         metricsInitialized = true;
     }

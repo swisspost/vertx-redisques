@@ -284,6 +284,37 @@ public class QueueMetricsSharedOwnerTest {
     }
 
     @Test
+    public void meterRemovalFailureStillEvictsEmptyOwnerAndAllowsFreshJoin() {
+        Vertx vertx = Vertx.vertx();
+        MeterRegistry registry = new SimpleMeterRegistry();
+        AtomicBoolean failFirstRemoval = new AtomicBoolean(true);
+        registry.config().onMeterRemoved(meter -> {
+            if (failFirstRemoval.compareAndSet(true, false)) {
+                throw new IllegalStateException("meter removal listener failed");
+            }
+        });
+        QueueMetrics first = metrics(vertx, registry, "remove-failure", "redisques", "redisques:queues:", 0);
+        QueueMetrics retry = null;
+        try {
+            first.initMicrometerMetrics();
+            Future<Void> firstStop = first.stop();
+            assertTrue(firstStop.failed());
+            assertTrue(firstStop.cause().getMessage().contains("meter removal listener failed"));
+
+            retry = metrics(vertx, registry, "remove-failure", "redisques", "redisques:queues:", 0);
+            retry.initMicrometerMetrics();
+            assertEquals("fresh owner registers its consumer gauge", 1,
+                    registry.getMeters().stream().filter(meter -> meter instanceof Gauge).count());
+            assertTrue(retry.stop().succeeded());
+            assertTrue(registry.getMeters().stream().noneMatch(meter -> meter instanceof Gauge));
+        } finally {
+            first.stop();
+            if (retry != null) retry.stop();
+            vertx.close().toCompletionStage().toCompletableFuture().join();
+        }
+    }
+
+    @Test
     public void queuedTimerStartAfterLastLeaveDoesNotCreateATimer() {
         MeterRegistry registry = new SimpleMeterRegistry();
         Vertx vertx = mock(Vertx.class);

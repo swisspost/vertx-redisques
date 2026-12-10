@@ -92,6 +92,26 @@ public final class SharedMetricsOwner {
         ownedMeters.clear();
     }
 
+    private Throwable removeOwnedMetersBestEffort() {
+        Throwable failure = null;
+        for (Meter meter : new ArrayList<>(ownedMeters)) {
+            try {
+                registry.remove(meter);
+            } catch (RuntimeException | Error removalFailure) {
+                failure = combineCleanupFailures(failure, removalFailure);
+            }
+        }
+        ownedMeters.clear();
+        return failure;
+    }
+
+    private Throwable combineCleanupFailures(Throwable failure, Throwable additionalFailure) {
+        if (additionalFailure == null) return failure;
+        if (failure == null) return additionalFailure;
+        if (failure != additionalFailure) failure.addSuppressed(additionalFailure);
+        return failure;
+    }
+
     private <T> void register(MetricMeter metric, T value, java.util.function.ToDoubleFunction<T> reader) {
         Gauge gauge = Gauge.builder(metric.getId(), value, reader)
                 .description(metric.getDescription())
@@ -305,7 +325,7 @@ public final class SharedMetricsOwner {
         boolean completeStop;
         synchronized (this) {
             participant.inFlight--;
-            completeStop = participant.cleanupComplete && participant.inFlight == 0;
+            completeStop = participant.cleanupComplete && participant.cleanupFailure == null && participant.inFlight == 0;
         }
         if (completeStop) participant.stopPromise.tryComplete();
     }
@@ -326,6 +346,7 @@ public final class SharedMetricsOwner {
     private Future<Void> leaveParticipant(Participant participant) {
         Participant replacement = null;
         long replacementGeneration = -1;
+        Throwable cleanupFailure = null;
         synchronized (OWNERS) {
             synchronized (this) {
                 if (!participants.remove(participant)) return participant.stopFuture;
@@ -334,14 +355,22 @@ public final class SharedMetricsOwner {
                 participant.consumerCount.set(0);
                 long ready = 0, consuming = 0;
                 for (Participant remaining : participants) {
-                    ready += remaining.collector.readyCount();
-                    consuming += remaining.collector.consumingCount();
+                    if (remaining.collector != null) {
+                        ready += remaining.collector.readyCount();
+                        consuming += remaining.collector.consumingCount();
+                    }
                 }
                 readyQueues.set(ready);
                 consumingQueues.set(consuming);
                 if (schedulerOwner == participant) {
                     ++generation;
-                    if (timerId >= 0) participant.vertx.cancelTimer(timerId);
+                    if (timerId >= 0) {
+                        try {
+                            participant.vertx.cancelTimer(timerId);
+                        } catch (RuntimeException | Error cancellationFailure) {
+                            cleanupFailure = combineCleanupFailures(cleanupFailure, cancellationFailure);
+                        }
+                    }
                     timerId = -1;
                     schedulerOwner = null;
                     if (!participants.isEmpty()) {
@@ -351,10 +380,16 @@ public final class SharedMetricsOwner {
                 }
                 if (participants.isEmpty()) {
                     ++generation;
-                    if (timerId >= 0) participant.vertx.cancelTimer(timerId);
+                    if (timerId >= 0) {
+                        try {
+                            participant.vertx.cancelTimer(timerId);
+                        } catch (RuntimeException | Error cancellationFailure) {
+                            cleanupFailure = combineCleanupFailures(cleanupFailure, cancellationFailure);
+                        }
+                    }
                     timerId = -1;
                     schedulerOwner = null;
-                    ownedMeters.forEach(registry::remove);
+                    cleanupFailure = combineCleanupFailures(cleanupFailure, removeOwnedMetersBestEffort());
                     Map<String, SharedMetricsOwner> byIdentifier = OWNERS.get(registry);
                     if (byIdentifier != null && byIdentifier.get(identifier) == this) {
                         byIdentifier.remove(identifier);
@@ -374,9 +409,11 @@ public final class SharedMetricsOwner {
         boolean completeStop;
         synchronized (this) {
             participant.cleanupComplete = true;
+            participant.cleanupFailure = cleanupFailure;
             completeStop = participant.inFlight == 0;
         }
-        if (completeStop) participant.stopPromise.tryComplete();
+        if (cleanupFailure != null) participant.stopPromise.tryFail(cleanupFailure);
+        else if (completeStop) participant.stopPromise.tryComplete();
         return participant.stopFuture;
     }
 
@@ -389,14 +426,17 @@ public final class SharedMetricsOwner {
         private final Future<Void> stopFuture = stopPromise.future();
         private boolean closed;
         private boolean cleanupComplete;
+        private Throwable cleanupFailure;
         private int inFlight;
 
         private Participant(Vertx vertx, KeyspaceHelper helper, Lock lock, long intervalSec) {
             this.vertx = vertx;
             Context current = Vertx.currentContext();
             this.context = current == null ? vertx.getOrCreateContext() : current;
-            this.collector = new MetricsCollector(vertx, helper, identifier, registry, lock, intervalSec,
-                    activeQueues, maxQueueSize, false);
+            this.collector = intervalSec > 0
+                    ? new MetricsCollector(vertx, helper, identifier, registry, lock, intervalSec,
+                            activeQueues, maxQueueSize, false)
+                    : null;
         }
 
         public void setConsumerCount(int count) {
