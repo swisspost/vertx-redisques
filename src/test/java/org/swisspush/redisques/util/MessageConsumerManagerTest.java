@@ -14,14 +14,21 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.Mockito;
 
 import java.util.UUID;
+
+import static org.junit.Assert.assertSame;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 @RunWith(VertxUnitRunner.class)
 public class MessageConsumerManagerTest {
 
     private Vertx vertx;
     private MessageConsumerManager manager;
+    private Promise<Void> pendingUnregister;
 
     @Before
     public void setUp() {
@@ -31,6 +38,9 @@ public class MessageConsumerManagerTest {
 
     @After
     public void tearDown(TestContext context) {
+        if (pendingUnregister != null) {
+            pendingUnregister.tryComplete();
+        }
         Async async = context.async();
         manager.unregisterAll()
                 .compose(event -> vertx.close())
@@ -99,6 +109,29 @@ public class MessageConsumerManagerTest {
                 context.assertFalse(second.isRegistered());
                 async.complete();
             }));
+        }));
+    }
+
+    @Test
+    public void testRepeatedUnregisterAllSharesPendingFuture(TestContext context) {
+        Async async = context.async();
+        @SuppressWarnings("unchecked")
+        MessageConsumer<String> consumer = Mockito.mock(MessageConsumer.class);
+        pendingUnregister = Promise.promise();
+        when(consumer.isRegistered()).thenReturn(true);
+        when(consumer.unregister()).thenReturn(pendingUnregister.future());
+        manager.manage(consumer);
+
+        Future<Void> first = manager.unregisterAll();
+        Future<Void> repeated = manager.unregisterAll();
+        assertSame(first, repeated);
+        context.assertFalse(first.isComplete());
+        verify(consumer, times(1)).unregister();
+
+        pendingUnregister.complete();
+        first.onComplete(context.asyncAssertSuccess(result -> {
+            context.assertEquals(0, manager.size());
+            async.complete();
         }));
     }
 

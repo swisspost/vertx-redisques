@@ -349,8 +349,13 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
         final String postItem = new JsonObject().put("method", "POST").put("uri", "/foo").encode();
         final String getItem = new JsonObject().put("method", "GET").put("uri", "/foo").encode();
         flushAll();
+        // This test manually invokes processMultipleItems; hold off the automatic consumer path.
+        lockQueue(queueName);
+        assertLockExists(context, queueName);
         vertx.eventBus().consumer(RedisquesConfiguration.PROP_PROCESSOR_ADDRESS, (Handler<Message<JsonObject>>) event -> {
             if (!Boolean.parseBoolean(event.body().getString("batchQueue"))) {
+                context.fail("unexpected non-batch processor request for " + queueName);
+                event.fail(1, "unexpected non-batch processor request");
                 return;
             }
 
@@ -414,8 +419,13 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
         final String fooItem = new JsonObject().put("method", "POST").put("uri", "/foo").encode();
         final String barItem = new JsonObject().put("method", "POST").put("uri", "/bar").encode();
         flushAll();
+        // This test manually invokes processMultipleItems; hold off the automatic consumer path.
+        lockQueue(queueName);
+        assertLockExists(context, queueName);
         vertx.eventBus().consumer(RedisquesConfiguration.PROP_PROCESSOR_ADDRESS, (Handler<Message<JsonObject>>) event -> {
             if (!Boolean.parseBoolean(event.body().getString("batchQueue"))) {
+                context.fail("unexpected non-batch processor request for " + queueName);
+                event.fail(1, "unexpected non-batch processor request");
                 return;
             }
 
@@ -483,8 +493,13 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
         final String postItem = new JsonObject().put("method", "POST").put("uri", "/foo").encode();
         final String postItemWithNoUri = new JsonObject().put("method", "POST").encode();
         flushAll();
+        // This test manually invokes processMultipleItems; hold off the automatic consumer path.
+        lockQueue(queueName);
+        assertLockExists(context, queueName);
         vertx.eventBus().consumer(RedisquesConfiguration.PROP_PROCESSOR_ADDRESS, (Handler<Message<JsonObject>>) event -> {
             if (!Boolean.parseBoolean(event.body().getString("batchQueue"))) {
+                context.fail("unexpected non-batch processor request for " + queueName);
+                event.fail(1, "unexpected non-batch processor request");
                 return;
             }
 
