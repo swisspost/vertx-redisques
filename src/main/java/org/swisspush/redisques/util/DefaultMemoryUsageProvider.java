@@ -1,6 +1,9 @@
 package org.swisspush.redisques.util;
 
+import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import io.vertx.redis.client.Response;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.swisspush.redisques.queue.RedisService;
@@ -13,56 +16,117 @@ public class DefaultMemoryUsageProvider implements MemoryUsageProvider {
     private final Logger log = LoggerFactory.getLogger(DefaultMemoryUsageProvider.class);
 
     private final RedisService redisService;
+    private final Vertx vertx;
+    private final Object lifecycleLock = new Object();
 
     private Optional<Integer> currentMemoryUsagePercentageOpt = Optional.empty();
+    private long timerId;
+    private boolean stopped;
+    private int inFlightPolls;
+    private Future<Void> stopFuture;
+    private Promise<Void> stopPromise;
 
     private static final int MAX_PERCENTAGE = 100;
     private static final int MIN_PERCENTAGE = 0;
 
     public DefaultMemoryUsageProvider(RedisService redisService, Vertx vertx, int memoryUsageCheckIntervalSec) {
         this.redisService = redisService;
+        this.vertx = vertx;
         updateCurrentMemoryUsage();
-        vertx.setPeriodic(memoryUsageCheckIntervalSec * 1000L, event -> updateCurrentMemoryUsage());
+        timerId = vertx.setPeriodic(memoryUsageCheckIntervalSec * 1000L, event -> updateCurrentMemoryUsage());
     }
 
     public Optional<Integer> currentMemoryUsagePercentage() {
         return currentMemoryUsagePercentageOpt;
     }
 
+    public Future<Void> stop() {
+        Promise<Void> promiseToComplete = null;
+        Future<Void> result;
+        synchronized (lifecycleLock) {
+            if (stopFuture != null) {
+                return stopFuture;
+            }
+
+            stopped = true;
+            stopPromise = Promise.promise();
+            stopFuture = stopPromise.future();
+            if (inFlightPolls == 0) {
+                promiseToComplete = stopPromise;
+            }
+            result = stopFuture;
+        }
+
+        vertx.cancelTimer(timerId);
+        if (promiseToComplete != null) {
+            promiseToComplete.complete();
+        }
+        return result;
+    }
+
     private void updateCurrentMemoryUsage() {
-        redisService.info(Collections.singletonList("memory"))
-                .onComplete(memoryInfoEvent -> {
-                    if (memoryInfoEvent.failed()) {
-                        log.error("Unable to get memory information from redis", memoryInfoEvent.cause());
-                        currentMemoryUsagePercentageOpt = Optional.empty();
-                        return;
-                    }
+        synchronized (lifecycleLock) {
+            if (stopped) {
+                return;
+            }
+            inFlightPolls++;
+        }
+        Future<Response> memoryInfoFuture;
+        try {
+            memoryInfoFuture = redisService.info(Collections.singletonList("memory"));
+        } catch (RuntimeException exception) {
+            pollCompleted();
+            throw exception;
+        }
+        memoryInfoFuture.onComplete(memoryInfoEvent -> {
+            try {
+                if (memoryInfoEvent.failed()) {
+                    log.error("Unable to get memory information from redis", memoryInfoEvent.cause());
+                    currentMemoryUsagePercentageOpt = Optional.empty();
+                    return;
+                }
 
-                    String memoryInfo = memoryInfoEvent.result().toString();
+                String memoryInfo = memoryInfoEvent.result().toString();
 
-                    Optional<Long> availableMemory = availableMemory(memoryInfo);
-                    if (availableMemory.isEmpty()) {
-                        currentMemoryUsagePercentageOpt = Optional.empty();
-                        return;
-                    }
+                Optional<Long> availableMemory = availableMemory(memoryInfo);
+                if (availableMemory.isEmpty()) {
+                    currentMemoryUsagePercentageOpt = Optional.empty();
+                    return;
+                }
 
-                    Optional<Long> usedMemory = evaluateProperty(memoryInfo, "used_memory", true);
-                    if (usedMemory.isEmpty()) {
-                        currentMemoryUsagePercentageOpt = Optional.empty();
-                        return;
-                    }
+                Optional<Long> usedMemory = evaluateProperty(memoryInfo, "used_memory", true);
+                if (usedMemory.isEmpty()) {
+                    currentMemoryUsagePercentageOpt = Optional.empty();
+                    return;
+                }
 
-                    float currentMemoryUsagePercentage = ((float) usedMemory.get() / availableMemory.get()) * 100;
-                    if (currentMemoryUsagePercentage > MAX_PERCENTAGE) {
-                        currentMemoryUsagePercentage = MAX_PERCENTAGE;
-                    } else if (currentMemoryUsagePercentage < MIN_PERCENTAGE) {
-                        currentMemoryUsagePercentage = MIN_PERCENTAGE;
-                    }
+                float currentMemoryUsagePercentage = ((float) usedMemory.get() / availableMemory.get()) * 100;
+                if (currentMemoryUsagePercentage > MAX_PERCENTAGE) {
+                    currentMemoryUsagePercentage = MAX_PERCENTAGE;
+                } else if (currentMemoryUsagePercentage < MIN_PERCENTAGE) {
+                    currentMemoryUsagePercentage = MIN_PERCENTAGE;
+                }
 
-                    int roundedValue = Math.round(currentMemoryUsagePercentage);
-                    log.info("Current memory usage is {}%", roundedValue);
-                    currentMemoryUsagePercentageOpt = Optional.of(roundedValue);
-                });
+                int roundedValue = Math.round(currentMemoryUsagePercentage);
+                log.info("Current memory usage is {}%", roundedValue);
+                currentMemoryUsagePercentageOpt = Optional.of(roundedValue);
+            } finally {
+                pollCompleted();
+            }
+        });
+    }
+
+    private void pollCompleted() {
+        Promise<Void> promiseToComplete = null;
+        synchronized (lifecycleLock) {
+            inFlightPolls--;
+            if (stopped && inFlightPolls == 0) {
+                promiseToComplete = stopPromise;
+            }
+        }
+        if (promiseToComplete != null) {
+            promiseToComplete.complete();
+        }
     }
 
     /**

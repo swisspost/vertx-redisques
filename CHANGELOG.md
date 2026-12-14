@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 
+## [4.1.59-SNAPSHOT] - 2026-12-08
+### New features
+- Per-queue configurations support an optional `priority` (0-100, default 50). When several configurations match a queue,
+  each setting is taken from the matching configuration with the highest priority that defines it; ties are broken by
+  config name. Previously the winner was arbitrary. A priority outside 0-100 is rejected: `setPerQueueConfiguration`
+  replies with an error (the existing config stays unchanged) and static `queueConfigurations` fail to load.
+
+### Bugfixes
+- Per-queue configurations are now keyed by config name instead of pattern internally, so configurations sharing the same
+  pattern no longer overwrite each other's settings.
+- `QueueConfigurationProvider#removeQueueConfiguration(String)` now also removes the config's settings on the instance
+  executing the delete (previously only the other instances cleaned them up, the local one kept them until restart).
+- Enqueue with an enqueue patrol limit no longer waits the full running-state collection timeout (2 s) per request.
+  `QueueStatisticsCollector#getApproximateQueueSize(String)` now serves the size from a local cache that is refreshed
+  in the background every 30 s (started lazily on first use). The size may therefore be up to one refresh interval stale,
+  and is reported as 0 until the first refresh has completed (fail-open). A failed refresh keeps the previously cached sizes.
+
 ## [4.1.54-SNAPSHOT] - 2026-07-20
 ### New features
 - Added new action:

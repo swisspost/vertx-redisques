@@ -39,6 +39,7 @@ public class RedisquesConfigurationTest {
         testContext.assertEquals(config.getRedisReconnectDelaySec(), 30);
         testContext.assertEquals(config.getCheckInterval(), 60);
         testContext.assertEquals(config.getProcessorTimeout(), 240000);
+        testContext.assertEquals(config.getShutdownTimeoutMs(), 240000);
         testContext.assertEquals(config.getProcessorDelayMax(), 0L);
         testContext.assertEquals(config.getHttpRequestHandlerMaxHeaderSize(), 8192);
         testContext.assertEquals(config.getHttpRequestHandlerMaxInitialLineLength(), 4096);
@@ -82,6 +83,7 @@ public class RedisquesConfigurationTest {
                 .redisReconnectDelaySec(60)
                 .checkInterval(5)
                 .processorTimeout(10)
+                .shutdownTimeoutMs(12345)
                 .processorDelayMax(50)
                 .httpRequestHandlerEnabled(true)
                 .httpRequestHandlerAuthenticationEnabled(true)
@@ -131,6 +133,7 @@ public class RedisquesConfigurationTest {
         testContext.assertEquals(config.getRedisReconnectDelaySec(), 60);
         testContext.assertEquals(config.getCheckInterval(), 5);
         testContext.assertEquals(config.getProcessorTimeout(), 10);
+        testContext.assertEquals(config.getShutdownTimeoutMs(), 12345);
         testContext.assertEquals(config.getProcessorDelayMax(), 50L);
         testContext.assertEquals(config.getHttpRequestHandlerMaxInitialLineLength(), 9999);
         testContext.assertTrue(config.getHttpRequestHandlerEnabled());
@@ -185,6 +188,7 @@ public class RedisquesConfigurationTest {
         testContext.assertEquals(json.getInteger(PROP_REDIS_RECONNECT_DELAY_SEC), 30);
         testContext.assertEquals(json.getInteger(PROP_CHECK_INTERVAL), 60);
         testContext.assertEquals(json.getInteger(PROP_PROCESSOR_TIMEOUT), 240000);
+        testContext.assertEquals(json.getInteger(PROP_SHUTDOWN_TIMEOUT_MS), 240000);
         testContext.assertEquals(json.getInteger(PROP_PROCESSOR_DELAY_MAX), 0);
         testContext.assertEquals(json.getInteger(PROP_HTTP_REQUEST_HANDLER_MAX_HEADER_SIZE), 8192);
         testContext.assertEquals(json.getInteger(PROP_HTTP_REQUEST_HANDLER_MAX_INITIAL_LINE_LENGTH), 4096);
@@ -338,6 +342,7 @@ public class RedisquesConfigurationTest {
         testContext.assertEquals(config.getRedisReconnectDelaySec(), 30);
         testContext.assertEquals(config.getCheckInterval(), 60);
         testContext.assertEquals(config.getProcessorTimeout(), 240000);
+        testContext.assertEquals(config.getShutdownTimeoutMs(), 240000);
         testContext.assertEquals(config.getProcessorDelayMax(), 0L);
         testContext.assertFalse(config.getHttpRequestHandlerEnabled());
         testContext.assertEquals(config.getHttpRequestHandlerMaxInitialLineLength(), 4096);
@@ -368,6 +373,15 @@ public class RedisquesConfigurationTest {
         testContext.assertFalse(config.getTcpKeepAlive());
         testContext.assertEquals(config.getRedisReplicasType(), RedisReplicas.NEVER);
         testContext.assertEquals(config.getQueueConfigCleanupInterval(), 60_000L);
+    }
+
+    @Test
+    public void testShutdownTimeoutConfigurationRoundTrip(TestContext testContext) {
+        RedisquesConfiguration configured = with().shutdownTimeoutMs(12345).build();
+        JsonObject json = configured.asJsonObject();
+        testContext.assertEquals(json.getInteger(PROP_SHUTDOWN_TIMEOUT_MS), 12345);
+        testContext.assertEquals(fromJsonObject(json).getShutdownTimeoutMs(), 12345);
+        testContext.assertEquals(with().shutdownTimeoutMs(0).build().getShutdownTimeoutMs(), 240000);
     }
 
     @Test

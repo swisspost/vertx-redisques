@@ -8,6 +8,9 @@ import io.vertx.core.eventbus.Message;
 import io.vertx.core.eventbus.MessageConsumer;
 
 import java.util.List;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -20,7 +23,9 @@ public class MessageConsumerManager {
 
     private final Vertx vertx;
     private final List<MessageConsumer<?>> consumers = new CopyOnWriteArrayList<>();
+    private final Map<MessageConsumer<?>, Future<Void>> unregisterFutures = new HashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private Future<Void> unregisterAllFuture;
 
     public MessageConsumerManager(Vertx vertx) {
         this.vertx = Objects.requireNonNull(vertx);
@@ -58,30 +63,43 @@ public class MessageConsumerManager {
     /**
      * Unregisters one managed consumer and removes it from the managed consumer set.
      */
-    public Future<Void> unregister(MessageConsumer<?> consumer) {
+    public synchronized Future<Void> unregister(MessageConsumer<?> consumer) {
         Objects.requireNonNull(consumer);
+        Future<Void> existing = unregisterFutures.get(consumer);
+        if (existing != null) {
+            return existing;
+        }
         Future<Void> unregisterFuture = consumer.isRegistered() ? consumer.unregister() : Future.succeededFuture();
-        return unregisterFuture.onSuccess(event -> remove(consumer));
+        unregisterFutures.put(consumer, unregisterFuture);
+        unregisterFuture.onSuccess(event -> {
+            remove(consumer);
+            synchronized (MessageConsumerManager.this) {
+                unregisterFutures.remove(consumer, unregisterFuture);
+            }
+        });
+        return unregisterFuture;
     }
 
     /**
      * Unregisters all currently registered managed consumers and clears the managed consumer set.
      */
-    public Future<Void> unregisterAll() {
-        List<MessageConsumer<?>> managedConsumers = closeAndGetManagedConsumers();
-        List<MessageConsumer<?>> registeredConsumers = managedConsumers.stream()
-                .filter(MessageConsumer::isRegistered)
-                .collect(Collectors.toList());
-        if (registeredConsumers.isEmpty()) {
-            removeAll(managedConsumers);
-            return Future.succeededFuture();
+    public synchronized Future<Void> unregisterAll() {
+        if (unregisterAllFuture != null) {
+            return unregisterAllFuture;
         }
-        List<Future<Void>> unregisterFutures = registeredConsumers.stream()
-                .map(MessageConsumer::unregister)
+        closed.set(true);
+        List<MessageConsumer<?>> managedConsumers = new ArrayList<>(consumers);
+        if (managedConsumers.isEmpty()) {
+            removeAll(managedConsumers);
+            unregisterAllFuture = Future.succeededFuture();
+            return unregisterAllFuture;
+        }
+        List<Future<Void>> unregisterFutures = managedConsumers.stream()
+                .map(this::unregister)
                 .collect(Collectors.toList());
-        Future<Void> unregisterFuture = Future.join(unregisterFutures).mapEmpty();
-        unregisterFuture.onSuccess(event -> removeAll(managedConsumers));
-        return unregisterFuture;
+        unregisterAllFuture = Future.join(unregisterFutures).mapEmpty();
+        unregisterAllFuture.onSuccess(event -> removeAll(managedConsumers));
+        return unregisterAllFuture;
     }
 
     public void unregisterAll(Handler<AsyncResult<Void>> handler) {
@@ -94,11 +112,6 @@ public class MessageConsumerManager {
 
     public boolean isClosed() {
         return closed.get();
-    }
-
-    private synchronized List<MessageConsumer<?>> closeAndGetManagedConsumers() {
-        closed.set(true);
-        return new CopyOnWriteArrayList<>(consumers);
     }
 
     private void assertOpen() {

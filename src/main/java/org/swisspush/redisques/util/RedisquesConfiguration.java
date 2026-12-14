@@ -38,6 +38,7 @@ public class RedisquesConfiguration {
     private final int checkInterval;
     private final int processorTimeout;
     private final long processorDelayMax;
+    private int shutdownTimeoutMs = DEFAULT_PROCESSOR_TIMEOUT_MS;
     private final int httpRequestHandlerMaxHeaderSize;
     private final int httpRequestHandlerMaxInitialLineLength;
     private final boolean httpRequestHandlerEnabled;
@@ -137,6 +138,7 @@ public class RedisquesConfiguration {
     public static final String PROP_CHECK_INTERVAL = "checkInterval";
     public static final String PROP_PROCESSOR_TIMEOUT = "processorTimeout";
     public static final String PROP_PROCESSOR_DELAY_MAX = "processorDelayMax";
+    public static final String PROP_SHUTDOWN_TIMEOUT_MS = "shutdownTimeoutMs";
     public static final String PROP_HTTP_REQUEST_HANDLER_MAX_HEADER_SIZE = "httpRequestHandlerMaxHeaderSize";
     public static final String PROP_HTTP_REQUEST_HANDLER_MAX_INITIAL_LINE_LENGTH = "httpRequestHandlerMaxInitialLineLength";
     public static final String PROP_HTTP_REQUEST_HANDLER_ENABLED = "httpRequestHandlerEnabled";
@@ -486,6 +488,12 @@ public class RedisquesConfiguration {
                 builder.activeQueueRegRefreshReqQuotaAcquireRetryTimeMs,
                 builder.tcpKeepAlive,
                 builder.queueConfigCleanupInterval);
+        if (builder.shutdownTimeoutMs > 0) {
+            this.shutdownTimeoutMs = builder.shutdownTimeoutMs;
+        } else {
+            LoggerFactory.getLogger(RedisquesConfiguration.class).warn("Overridden shutdownTimeoutMs of {} is not valid. Using default value of {} instead.",
+                    builder.shutdownTimeoutMs, DEFAULT_PROCESSOR_TIMEOUT_MS);
+        }
     }
 
     public JsonObject asJsonObject() {
@@ -515,6 +523,7 @@ public class RedisquesConfiguration {
         obj.put(PROP_CHECK_INTERVAL, getCheckInterval());
         obj.put(PROP_PROCESSOR_TIMEOUT, getProcessorTimeout());
         obj.put(PROP_PROCESSOR_DELAY_MAX, getProcessorDelayMax());
+        obj.put(PROP_SHUTDOWN_TIMEOUT_MS, getShutdownTimeoutMs());
         obj.put(PROP_HTTP_REQUEST_HANDLER_MAX_HEADER_SIZE, getHttpRequestHandlerMaxHeaderSize());
         obj.put(PROP_HTTP_REQUEST_HANDLER_MAX_INITIAL_LINE_LENGTH, getHttpRequestHandlerMaxInitialLineLength());
         obj.put(PROP_HTTP_REQUEST_HANDLER_ENABLED, getHttpRequestHandlerEnabled());
@@ -625,6 +634,9 @@ public class RedisquesConfiguration {
         }
         if (json.containsKey(PROP_PROCESSOR_DELAY_MAX)) {
             builder.processorDelayMax(json.getLong(PROP_PROCESSOR_DELAY_MAX));
+        }
+        if (json.containsKey(PROP_SHUTDOWN_TIMEOUT_MS)) {
+            builder.shutdownTimeoutMs(json.getInteger(PROP_SHUTDOWN_TIMEOUT_MS));
         }
         if (json.containsKey(PROP_HTTP_REQUEST_HANDLER_MAX_HEADER_SIZE)) {
             builder.httpRequestHandlerMaxHeaderSize(json.getInteger(PROP_HTTP_REQUEST_HANDLER_MAX_HEADER_SIZE));
@@ -825,6 +837,10 @@ public class RedisquesConfiguration {
         return processorDelayMax;
     }
 
+    public int getShutdownTimeoutMs() {
+        return shutdownTimeoutMs;
+    }
+
     public int getHttpRequestHandlerMaxHeaderSize() {
         return httpRequestHandlerMaxHeaderSize;
     }
@@ -1018,6 +1034,7 @@ public class RedisquesConfiguration {
         private int checkInterval;
         private int processorTimeout;
         private long processorDelayMax;
+        private int shutdownTimeoutMs;
         private boolean micrometerMetricsEnabled;
         private boolean redisMonitoringEnabled;
         private String micrometerMetricsIdentifier;
@@ -1070,6 +1087,7 @@ public class RedisquesConfiguration {
             this.checkInterval = DEFAULT_CHECK_INTERVAL_S; //60s
             this.processorTimeout = DEFAULT_PROCESSOR_TIMEOUT_MS;
             this.processorDelayMax = 0;
+            this.shutdownTimeoutMs = DEFAULT_PROCESSOR_TIMEOUT_MS;
             this.httpRequestHandlerMaxHeaderSize = DEFAULT_HTTP_REQUEST_HANDLER_MAX_HEADER_SIZE;
             this.httpRequestHandlerMaxInitialLineLength = DEFAULT_HTTP_REQUEST_HANDLER_MAX_INITIAL_LINE_LENGTH;
             this.httpRequestHandlerEnabled = false;
@@ -1224,6 +1242,11 @@ public class RedisquesConfiguration {
 
         public RedisquesConfigurationBuilder processorDelayMax(long processorDelayMax) {
             this.processorDelayMax = processorDelayMax;
+            return this;
+        }
+
+        public RedisquesConfigurationBuilder shutdownTimeoutMs(int shutdownTimeoutMs) {
+            this.shutdownTimeoutMs = shutdownTimeoutMs;
             return this;
         }
 
