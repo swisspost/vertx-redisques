@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 
+## [4.1.61-SNAPSHOT] - 2026-12-14
+### Bugfixes
+- The HTTP monitor no longer reports `size: 0` (or hides the queue without `emptyQueues=true`) for a locked, non-empty
+  queue after the consumer detects the lock (#440). The consumer now keeps the last recorded item count when it returns
+  a queue to `READY`. A queue that is locked from the start still reports 0 until the periodic queue check refreshes its
+  size from Redis.
+
 ## [4.1.59-SNAPSHOT] - 2026-12-08
 ### New features
 - Per-queue configurations support an optional `priority` (0-100, default 50). When several configurations match a queue,
