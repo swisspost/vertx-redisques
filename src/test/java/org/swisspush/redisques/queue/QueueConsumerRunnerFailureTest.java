@@ -120,6 +120,21 @@ public class QueueConsumerRunnerFailureTest {
     }
 
     @Test
+    public void consumeOnLockedQueueKeepsRecordedItemCount() {
+        Response locked = mock(Response.class);
+        when(locked.toInteger()).thenReturn(1);
+        when(redisService.hexists("locks", QUEUE)).thenReturn(Future.succeededFuture(locked));
+        state().setQueueItemSize(5);
+
+        assertCompletedSuccessfully(runner.consume(QUEUE));
+
+        assertEquals(QueueState.READY, state().getState());
+        assertEquals(5L, state().getQueueItemSizeCounter());
+        verify(redisService, never()).lindex(anyString(), anyString());
+        verify(redisService, never()).lpop(anyList(), any());
+    }
+
+    @Test
     public void consumeCompletesWhenLocallyOwnedQueueIsEmpty() {
         when(redisService.lindex(QUEUE_KEY, "0")).thenReturn(Future.succeededFuture());
 
