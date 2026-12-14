@@ -124,6 +124,12 @@
             <scope>test</scope>
         </dependency>
         <dependency>
+            <groupId>com.hazelcast</groupId>
+            <artifactId>hazelcast</artifactId>
+            <version>${hazelcast.test.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>org.awaitility</groupId>
             <artifactId>awaitility</artifactId>
             <version>${awaitility.version}</version>
@@ -408,6 +414,10 @@
         <rest-assured.version>5.4.0</rest-assured.version>
         <commons-coded.version>1.16.0</commons-coded.version>
         <jackson-databind.version>2.18.11</jackson-databind.version>
+        <!-- Test-only: vertx-hazelcast (${vertx.version}) transitively pulls Hazelcast 5.6.0, which is compiled for
+             Java 17 (class file version 61). This project builds with Java 11 (version 55), so compiling the tests
+             fails with "bad class file ... wrong version 61.0, should be 55.0". 5.3.8 is Java 11 compatible. -->
+        <hazelcast.test.version>5.3.8</hazelcast.test.version>
         <project.build.sourceEncoding>UTF8</project.build.sourceEncoding>
     </properties>
 </project>
