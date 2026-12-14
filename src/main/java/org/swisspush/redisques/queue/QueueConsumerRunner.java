@@ -482,8 +482,19 @@ public class QueueConsumerRunner {
                 }
             } else {
                 log.debug("Got a request to consume from locked queue {}", queueName);
-                setMyQueuesState(queueName, QueueState.READY);
-                promise.complete();
+                // Refresh the item count from Redis, items are still added to or removed from a locked queue.
+                redisService.llen(keyspaceHelper.getQueuesPrefix() + queueName).onComplete(llenAnswer -> {
+                    if (llenAnswer.succeeded() && llenAnswer.result() != null) {
+                        myQueues.computeIfPresent(queueName, (s, queueProcessingState) -> {
+                            queueProcessingState.setQueueItemSize(llenAnswer.result().toInteger());
+                            return queueProcessingState;
+                        });
+                    } else if (llenAnswer.failed()) {
+                        log.warn("Failed to get size of locked queue {}", queueName, llenAnswer.cause());
+                    }
+                    setMyQueuesState(queueName, QueueState.READY);
+                    promise.complete();
+                });
             }
         });
         return promise.future();

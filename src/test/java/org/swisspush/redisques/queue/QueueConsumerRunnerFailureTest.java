@@ -120,18 +120,38 @@ public class QueueConsumerRunnerFailureTest {
     }
 
     @Test
-    public void consumeOnLockedQueueKeepsRecordedItemCount() {
-        Response locked = mock(Response.class);
-        when(locked.toInteger()).thenReturn(1);
-        when(redisService.hexists("locks", QUEUE)).thenReturn(Future.succeededFuture(locked));
+    public void consumeOnLockedQueueRefreshesItemCountFromRedis() {
+        mockLockedQueue();
+        Response length = mock(Response.class);
+        when(length.toInteger()).thenReturn(0);
+        when(redisService.llen(QUEUE_KEY)).thenReturn(Future.succeededFuture(length));
+        state().setQueueItemSize(5);
+
+        assertCompletedSuccessfully(runner.consume(QUEUE));
+
+        assertEquals(QueueState.READY, state().getState());
+        assertEquals(0L, state().getQueueItemSizeCounter());
+        verify(redisService, never()).lindex(anyString(), anyString());
+        verify(redisService, never()).lpop(anyList(), any());
+    }
+
+    @Test
+    public void consumeOnLockedQueueKeepsRecordedItemCountWhenSizeLookupFails() {
+        mockLockedQueue();
+        when(redisService.llen(QUEUE_KEY)).thenReturn(Future.failedFuture(FAILURE_MESSAGE));
         state().setQueueItemSize(5);
 
         assertCompletedSuccessfully(runner.consume(QUEUE));
 
         assertEquals(QueueState.READY, state().getState());
         assertEquals(5L, state().getQueueItemSizeCounter());
-        verify(redisService, never()).lindex(anyString(), anyString());
         verify(redisService, never()).lpop(anyList(), any());
+    }
+
+    private void mockLockedQueue() {
+        Response locked = mock(Response.class);
+        when(locked.toInteger()).thenReturn(1);
+        when(redisService.hexists("locks", QUEUE)).thenReturn(Future.succeededFuture(locked));
     }
 
     @Test
