@@ -484,15 +484,16 @@ public class QueueConsumerRunner {
                 log.debug("Got a request to consume from locked queue {}", queueName);
                 // Refresh the item count from Redis, items are still added to or removed from a locked queue.
                 redisService.llen(keyspaceHelper.getQueuesPrefix() + queueName).onComplete(llenAnswer -> {
-                    if (llenAnswer.succeeded() && llenAnswer.result() != null) {
-                        myQueues.computeIfPresent(queueName, (s, queueProcessingState) -> {
-                            queueProcessingState.setQueueItemSize(llenAnswer.result().toInteger());
-                            return queueProcessingState;
-                        });
-                    } else if (llenAnswer.failed()) {
+                    // the reply may arrive after the state was removed or replaced, only touch the state that started this read
+                    if (myQueues.get(queueName) == consumingState) {
+                        if (llenAnswer.succeeded() && llenAnswer.result() != null) {
+                            consumingState.setQueueItemSize(llenAnswer.result().toInteger());
+                        }
+                        resetQueueStateToReadyIfCurrent(queueName, consumingState);
+                    }
+                    if (llenAnswer.failed()) {
                         log.warn("Failed to get size of locked queue {}", queueName, llenAnswer.cause());
                     }
-                    setMyQueuesState(queueName, QueueState.READY);
                     promise.complete();
                 });
             }
@@ -801,6 +802,10 @@ public class QueueConsumerRunner {
             } else {
                 // This can happen when requests to consume happen at the same moment the queue is emptied.
                 log.debug("Got a request to consume from empty queue {}", queueName);
+                if (myQueues.get(queueName) == consumingState) {
+                    // the READY state keeps the recorded count, so an empty queue must not carry a stale one over
+                    consumingState.setQueueItemSize(0);
+                }
                 setMyQueuesStateIfCurrent(queueName, consumingState, QueueState.READY);
                 queueStatsService.dequeueStatisticMarkedForRemoval(queueName);
                 promise.complete();

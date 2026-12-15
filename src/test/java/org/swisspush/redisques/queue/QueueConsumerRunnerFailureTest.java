@@ -148,6 +148,60 @@ public class QueueConsumerRunnerFailureTest {
         verify(redisService, never()).lpop(anyList(), any());
     }
 
+    @Test
+    public void staleLockedQueueSizeReplyDoesNotRecreateRemovedQueue() {
+        mockLockedQueue();
+        Promise<Response> pendingSize = Promise.promise();
+        when(redisService.llen(QUEUE_KEY)).thenReturn(pendingSize.future());
+
+        Future<Void> consume = runner.consume(QUEUE);
+        assertFalse(consume.isComplete());
+        runner.getMyQueues().remove(QUEUE);
+        pendingSize.complete(integerResponse(7));
+
+        assertCompletedSuccessfully(consume);
+        assertFalse("stale LLEN reply must not recreate a queue this runner no longer owns",
+                runner.getMyQueues().containsKey(QUEUE));
+    }
+
+    @Test
+    public void staleLockedQueueSizeReplyDoesNotChangeReplacementConsumingState() {
+        Response locked = mock(Response.class);
+        when(locked.toInteger()).thenReturn(1);
+        // first consume sees the lock, the replacement consume does not
+        when(redisService.hexists("locks", QUEUE)).thenReturn(
+                Future.succeededFuture(locked), Future.succeededFuture());
+        Promise<Response> pendingSize = Promise.promise();
+        when(redisService.llen(QUEUE_KEY)).thenReturn(pendingSize.future());
+        Promise<Response> pendingRead = Promise.promise();
+        when(redisService.lindex(QUEUE_KEY, "0")).thenReturn(pendingRead.future());
+
+        Future<Void> staleConsume = runner.consume(QUEUE);
+        assertFalse(staleConsume.isComplete());
+
+        // Lose ownership, then mirror registerQueue: mark READY and start consuming again.
+        runner.getMyQueues().remove(QUEUE);
+        runner.setMyQueuesState(QUEUE, QueueState.READY);
+        Future<Void> replacementConsume = runner.consume(QUEUE);
+        assertFalse(replacementConsume.isComplete());
+        QueueProcessingState replacementState = state();
+        assertEquals(QueueState.CONSUMING, replacementState.getState());
+        verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
+
+        pendingSize.complete(integerResponse(7));
+
+        assertCompletedSuccessfully(staleConsume);
+        assertSame("stale LLEN reply must not replace the state of the newer consume", replacementState, state());
+        assertEquals(QueueState.CONSUMING, state().getState());
+        assertEquals("stale LLEN reply must not write its count into the newer state",
+                0L, state().getQueueItemSizeCounter());
+        assertFalse(replacementConsume.isComplete());
+
+        // the protection against overlapping reads must still hold
+        runner.consume(QUEUE);
+        verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
+    }
+
     private void mockLockedQueue() {
         Response locked = mock(Response.class);
         when(locked.toInteger()).thenReturn(1);
@@ -167,6 +221,17 @@ public class QueueConsumerRunnerFailureTest {
         verify(eventBus, never()).request(NOTIFY_ADDRESS, QUEUE);
         verify(redisService).hexists("locks", QUEUE);
         verify(vertx, never()).setTimer(anyLong(), any());
+    }
+
+    @Test
+    public void consumeOnEmptyQueueResetsRecordedItemCount() {
+        when(redisService.lindex(QUEUE_KEY, "0")).thenReturn(Future.succeededFuture());
+        state().setQueueItemSize(5);
+
+        assertCompletedSuccessfully(runner.consume(QUEUE));
+
+        assertEquals(QueueState.READY, state().getState());
+        assertEquals("an empty queue must not keep a stale item count", 0L, state().getQueueItemSizeCounter());
     }
 
     @Test
@@ -503,6 +568,12 @@ public class QueueConsumerRunnerFailureTest {
     private static void assertCompletedSuccessfully(Future<Void> future) {
         assertTrue("consume must complete instead of hanging", future.isComplete());
         assertTrue("consume must succeed, but failed with " + future.cause(), future.succeeded());
+    }
+
+    private static Response integerResponse(int value) {
+        Response response = mock(Response.class);
+        when(response.toInteger()).thenReturn(value);
+        return response;
     }
 
     private static Response stringResponse(String value) {
