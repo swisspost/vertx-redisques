@@ -19,6 +19,7 @@ import org.swisspush.redisques.util.QueueConfigurationProvider;
 import org.swisspush.redisques.util.QueueStatisticsCollector;
 import org.swisspush.redisques.util.RedisquesConfiguration;
 import org.swisspush.redisques.util.RedisquesConfigurationProvider;
+import org.swisspush.redisques.util.ShutdownDeadline;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -135,6 +136,25 @@ public class QueueConsumerRunnerFailureTest {
         verify(redisService, never()).lpop(anyList(), any());
     }
 
+    /**
+     * A locked consume must replace a stale count with Redis LLEN without reading or removing items.
+     * This protects the non-empty queue count used by the HTTP monitor in issue #440.
+     */
+    @Test
+    public void consumeOnLockedQueueRefreshesNonzeroItemCountFromRedis() {
+        mockLockedQueue();
+        state().setQueueItemSize(2);
+        Response length = integerResponse(5);
+        when(redisService.llen(QUEUE_KEY)).thenReturn(Future.succeededFuture(length));
+
+        assertCompletedSuccessfully(runner.consume(QUEUE));
+
+        assertEquals(QueueState.READY, state().getState());
+        assertEquals(5L, state().getQueueItemSizeCounter());
+        verify(redisService, never()).lindex(anyString(), anyString());
+        verify(redisService, never()).lpop(anyList(), any());
+    }
+
     @Test
     public void consumeOnLockedQueueKeepsRecordedItemCountWhenSizeLookupFails() {
         mockLockedQueue();
@@ -200,6 +220,97 @@ public class QueueConsumerRunnerFailureTest {
         // the protection against overlapping reads must still hold
         runner.consume(QUEUE);
         verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
+    }
+
+    /**
+     * An old empty-read reply must not clear the count or reset a replacement consume to READY.
+     * The replacement must stay CONSUMING to prevent overlapping reads.
+     */
+    @Test
+    public void delayedEmptyReadDoesNotResetReplacementConsumingState() {
+        Promise<Response> oldRead = Promise.promise();
+        Promise<Response> replacementRead = Promise.promise();
+        when(redisService.lindex(QUEUE_KEY, "0")).thenReturn(oldRead.future(), replacementRead.future());
+
+        Future<Void> oldConsume = runner.consume(QUEUE);
+        // Model ownership loss and re-registration while the old read still waits for Redis.
+        runner.getMyQueues().remove(QUEUE);
+        runner.setMyQueuesState(QUEUE, QueueState.READY);
+        Future<Void> replacementConsume = runner.consume(QUEUE);
+        QueueProcessingState replacementState = state();
+        replacementState.setQueueItemSize(9);
+        assertFalse(replacementConsume.isComplete());
+        assertEquals(QueueState.CONSUMING, replacementState.getState());
+
+        // Return "empty" for the old read while the replacement read remains pending.
+        oldRead.complete();
+
+        assertCompletedSuccessfully(oldConsume);
+        assertSame(replacementState, state());
+        assertEquals(QueueState.CONSUMING, state().getState());
+        assertEquals(9L, state().getQueueItemSizeCounter());
+        assertFalse(replacementConsume.isComplete());
+        // A stale reply must not make another consume request start a third read.
+        runner.consume(QUEUE);
+        verify(redisService, times(2)).lindex(QUEUE_KEY, "0");
+    }
+
+    /**
+     * A failed late LLEN reply must finish its consume without recreating a removed local queue.
+     * Error handling must not restore state for a queue this runner no longer owns.
+     */
+    @Test
+    public void failedLockedQueueSizeReplyDoesNotRecreateRemovedQueue() {
+        mockLockedQueue();
+        Promise<Response> pendingSize = Promise.promise();
+        when(redisService.llen(QUEUE_KEY)).thenReturn(pendingSize.future());
+
+        Future<Void> consume = runner.consume(QUEUE);
+        assertFalse(consume.isComplete());
+        runner.getMyQueues().remove(QUEUE);
+        pendingSize.fail(FAILURE_MESSAGE);
+
+        assertCompletedSuccessfully(consume);
+        assertFalse("failed stale LLEN reply must not recreate a removed queue",
+                runner.getMyQueues().containsKey(QUEUE));
+        verify(redisService, never()).lindex(anyString(), anyString());
+        verify(redisService, never()).lpop(anyList(), any());
+    }
+
+    /**
+     * A failed old LLEN request must leave a newer consume's identity, count, and state unchanged.
+     * The failure path needs the same protection against overlapping reads as the successful reply path.
+     */
+    @Test
+    public void failedLockedQueueSizeReplyDoesNotChangeReplacementConsumingState() {
+        Response locked = mock(Response.class);
+        when(locked.toInteger()).thenReturn(1);
+        when(redisService.hexists("locks", QUEUE)).thenReturn(
+                Future.succeededFuture(locked), Future.succeededFuture());
+        Promise<Response> pendingSize = Promise.promise();
+        when(redisService.llen(QUEUE_KEY)).thenReturn(pendingSize.future());
+        Promise<Response> pendingRead = Promise.promise();
+        when(redisService.lindex(QUEUE_KEY, "0")).thenReturn(pendingRead.future());
+
+        Future<Void> staleConsume = runner.consume(QUEUE);
+        // Start a replacement read before the old size request fails.
+        runner.getMyQueues().remove(QUEUE);
+        runner.setMyQueuesState(QUEUE, QueueState.READY);
+        Future<Void> replacementConsume = runner.consume(QUEUE);
+        QueueProcessingState replacementState = state();
+        replacementState.setQueueItemSize(9);
+        assertFalse(replacementConsume.isComplete());
+
+        pendingSize.fail(FAILURE_MESSAGE);
+
+        assertCompletedSuccessfully(staleConsume);
+        assertSame(replacementState, state());
+        assertEquals(QueueState.CONSUMING, state().getState());
+        assertEquals(9L, state().getQueueItemSizeCounter());
+        assertFalse(replacementConsume.isComplete());
+        runner.consume(QUEUE);
+        verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
+        verify(redisService, never()).lpop(anyList(), any());
     }
 
     private void mockLockedQueue() {
@@ -298,6 +409,70 @@ public class QueueConsumerRunnerFailureTest {
         assertEquals(QueueState.READY, state().getState());
         verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
         verify(eventBus, never()).request(NOTIFY_ADDRESS, QUEUE);
+    }
+
+    /**
+     * Draining must wait for an accepted locked consume, but reject new dispatch requests.
+     * A pending LLEN reply must settle the drain and preserve the refreshed count in READY.
+     */
+    @Test
+    public void drainWaitsForPendingLockedQueueSizeRefreshAndRejectsNewDispatch() {
+        mockLockedQueue();
+        Promise<Response> pendingSize = Promise.promise();
+        when(redisService.llen(QUEUE_KEY)).thenReturn(pendingSize.future());
+
+        Future<Void> consume = runner.consume(QUEUE);
+        Future<Void> drain = runner.stopAcceptingAndDrain();
+        assertFalse(consume.isComplete());
+        assertFalse(drain.isComplete());
+        // The rejected consume completes without issuing another Redis size request.
+        assertCompletedSuccessfully(runner.consume(QUEUE));
+        verify(redisService, times(1)).llen(QUEUE_KEY);
+
+        pendingSize.complete(integerResponse(5));
+
+        assertCompletedSuccessfully(consume);
+        assertCompletedSuccessfully(drain);
+        assertEquals(QueueState.READY, state().getState());
+        assertEquals(5L, state().getQueueItemSizeCounter());
+        verify(redisService, never()).lindex(anyString(), anyString());
+        verify(redisService, never()).lpop(anyList(), any());
+    }
+
+    /**
+     * Deadline expiry fails the drain and blocks new work, even while a size request remains pending.
+     * Its later reply completes the accepted consume, but the deadline policy prevents a READY reset.
+     */
+    @Test
+    public void expiredDeadlineSettlesPendingLockedQueueSizeWithoutReplacingState() {
+        mockLockedQueue();
+        Promise<Response> pendingSize = Promise.promise();
+        when(redisService.llen(QUEUE_KEY)).thenReturn(pendingSize.future());
+
+        Future<Void> consume = runner.consume(QUEUE);
+        QueueProcessingState consumingState = state();
+        // Use a deadline already in the past so expiry does not depend on sleeping or a real timer.
+        long startTime = System.nanoTime() - 10_000_000L;
+        ShutdownDeadline deadline = new ShutdownDeadline(vertx, 1, startTime, false);
+        Future<Void> drain = runner.stopAcceptingAndDrain(deadline);
+        deadline.startTimer();
+
+        assertTrue(drain.isComplete());
+        assertTrue(drain.failed());
+        assertTrue(drain.cause() instanceof ShutdownDeadline.ShutdownTimeoutException);
+        assertCompletedSuccessfully(runner.consume(QUEUE));
+        assertFalse(consume.isComplete());
+
+        pendingSize.complete(integerResponse(5));
+
+        assertCompletedSuccessfully(consume);
+        assertSame(consumingState, state());
+        // The existing deadline guard keeps the state CONSUMING; stopping already prevents new dispatch.
+        assertEquals(QueueState.CONSUMING, state().getState());
+        assertEquals(5L, state().getQueueItemSizeCounter());
+        verify(redisService, times(1)).llen(QUEUE_KEY);
+        verify(redisService, never()).lindex(anyString(), anyString());
+        verify(redisService, never()).lpop(anyList(), any());
     }
 
     @Test
