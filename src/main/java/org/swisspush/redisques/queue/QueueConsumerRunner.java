@@ -482,8 +482,20 @@ public class QueueConsumerRunner {
                 }
             } else {
                 log.debug("Got a request to consume from locked queue {}", queueName);
-                setMyQueuesState(queueName, QueueState.READY);
-                promise.complete();
+                // Refresh the item count from Redis, items are still added to or removed from a locked queue.
+                redisService.llen(keyspaceHelper.getQueuesPrefix() + queueName).onComplete(llenAnswer -> {
+                    // the reply may arrive after the state was removed or replaced, only touch the state that started this read
+                    if (myQueues.get(queueName) == consumingState) {
+                        if (llenAnswer.succeeded() && llenAnswer.result() != null) {
+                            consumingState.setQueueItemSize(llenAnswer.result().toInteger());
+                        }
+                        resetQueueStateToReadyIfCurrent(queueName, consumingState);
+                    }
+                    if (llenAnswer.failed()) {
+                        log.warn("Failed to get size of locked queue {}", queueName, llenAnswer.cause());
+                    }
+                    promise.complete();
+                });
             }
         });
         return promise.future();
@@ -790,6 +802,10 @@ public class QueueConsumerRunner {
             } else {
                 // This can happen when requests to consume happen at the same moment the queue is emptied.
                 log.debug("Got a request to consume from empty queue {}", queueName);
+                if (myQueues.get(queueName) == consumingState) {
+                    // the READY state keeps the recorded count, so an empty queue must not carry a stale one over
+                    consumingState.setQueueItemSize(0);
+                }
                 setMyQueuesStateIfCurrent(queueName, consumingState, QueueState.READY);
                 queueStatsService.dequeueStatisticMarkedForRemoval(queueName);
                 promise.complete();
@@ -880,12 +896,22 @@ public class QueueConsumerRunner {
             }
             reset[0] = true;
             if (queueProcessingState.getState() == QueueState.CONSUMING) {
-                return new QueueProcessingState(QueueState.READY, currentTimeMillis());
+                return newReadyState(queueProcessingState);
             }
             queueProcessingState.setState(QueueState.READY);
             return queueProcessingState;
         });
         return reset[0];
+    }
+
+    /**
+     * Creates a fresh READY state (new identity and timestamps) that keeps the last known item count,
+     * so monitoring doesn't report 0 for a non-empty queue.
+     */
+    private QueueProcessingState newReadyState(QueueProcessingState previous) {
+        QueueProcessingState readyState = new QueueProcessingState(QueueState.READY, currentTimeMillis());
+        readyState.setQueueItemSize(previous.getQueueItemSizeCounter());
+        return readyState;
     }
 
     private void setMyQueuesStateIfCurrent(String queueName, QueueProcessingState expectedState, QueueState state) {
@@ -897,7 +923,7 @@ public class QueueConsumerRunner {
                 return queueProcessingState;
             }
             if (queueProcessingState.getState() == QueueState.CONSUMING && state == QueueState.READY) {
-                return new QueueProcessingState(QueueState.READY, currentTimeMillis());
+                return newReadyState(queueProcessingState);
             }
             queueProcessingState.setState(state);
             return queueProcessingState;
@@ -1032,7 +1058,7 @@ public class QueueConsumerRunner {
                 return new QueueProcessingState(state, 0);
             } else if (queueProcessingState.getState() == QueueState.CONSUMING && state == QueueState.READY) {
                 // update the state and the timestamp when we change from CONSUMING to READY
-                return new QueueProcessingState(QueueState.READY, currentTimeMillis());
+                return newReadyState(queueProcessingState);
             } else {
                 // update the state but leave the timestamp unchanged
                 queueProcessingState.setState(state);

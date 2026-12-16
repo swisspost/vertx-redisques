@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 
+## [4.1.61-SNAPSHOT] - 2026-12-14
+### Bugfixes
+- The HTTP monitor no longer reports `size: 0` (or hides the queue without `emptyQueues=true`) for a locked, non-empty
+  queue after the consumer detects the lock (#440). When the consumer detects a lock, it now refreshes the queue's item
+  count from Redis (`LLEN`) instead of resetting it to 0. If that lookup fails, the last recorded count is kept. A late
+  `LLEN` reply is ignored when the queue state was removed or replaced in the meantime.
+
 ## [4.1.59-SNAPSHOT] - 2026-12-08
 ### New features
 - Per-queue configurations support an optional `priority` (0-100, default 50). When several configurations match a queue,
