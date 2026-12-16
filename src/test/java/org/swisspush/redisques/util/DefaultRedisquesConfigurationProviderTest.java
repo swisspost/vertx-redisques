@@ -92,8 +92,7 @@ public class DefaultRedisquesConfigurationProviderTest {
                     vertx.setTimer(100, timerId -> {
                         context.assertEquals(23L, provider.configuration().getProcessorDelayMax());
                         provider.release().onComplete(context.asyncAssertSuccess(released ->
-                                vertx.eventBus().request(address, new JsonObject(), new DeliveryOptions().setSendTimeout(100),
-                                        context.asyncAssertFailure(cause -> {
+                                vertx.eventBus().request(address, new JsonObject(), new DeliveryOptions().setSendTimeout(100)).onComplete(context.asyncAssertFailure(cause -> {
                                             context.assertTrue(cause instanceof ReplyException);
                                             context.assertEquals(ReplyFailure.NO_HANDLERS, ((ReplyException) cause).failureType());
                                             vertx.close().onComplete(context.asyncAssertSuccess(closed -> async.complete()));

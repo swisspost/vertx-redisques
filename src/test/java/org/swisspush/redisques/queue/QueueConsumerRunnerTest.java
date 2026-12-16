@@ -52,7 +52,7 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
 
     @After
     public void tearDown(TestContext context) {
-        vertx.close(context.asyncAssertSuccess());
+        vertx.close().onComplete(context.asyncAssertSuccess());
     }
 
     @Before
@@ -91,7 +91,7 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
                 .build();
 
         redisQues.disableMigrationTool();
-        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             keyspaceHelper = redisQues.getKeyspaceHelper();
             log.info("vert.x Deploy - {} was successful.", redisQues.getClass().getSimpleName());

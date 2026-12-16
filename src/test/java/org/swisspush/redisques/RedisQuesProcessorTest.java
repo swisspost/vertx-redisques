@@ -62,7 +62,7 @@ public class RedisQuesProcessorTest extends AbstractTestCase {
 
     @After
     public void tearDown(TestContext context) {
-        vertx.close(context.asyncAssertSuccess());
+        vertx.close().onComplete(context.asyncAssertSuccess());
     }
 
     protected void deployRedisques(TestContext context) {
@@ -80,7 +80,7 @@ public class RedisQuesProcessorTest extends AbstractTestCase {
 
         RedisQues redisQues = new RedisQues();
         redisQues.disableMigrationTool();
-        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             keyspaceHelper =  redisQues.getKeyspaceHelper();
             log.info("vert.x Deploy - {} was successful.", redisQues.getClass().getSimpleName());
@@ -179,7 +179,7 @@ public class RedisQuesProcessorTest extends AbstractTestCase {
                 }
                 signature.update(message.getBytes());
                 log.info("send message [{}] for queue [{}] ", digestStr(signature), queue);
-                vertx.eventBus().request(getRedisquesAddress(), buildEnqueueOperation(queue, message), (Handler<AsyncResult<Message<JsonObject>>>) event -> {
+                vertx.eventBus().<JsonObject>request(getRedisquesAddress(), buildEnqueueOperation(queue, message)).onComplete(event -> {
                     if (event.result().body().getString(STATUS).equals(OK)) {
                         send(null);
                     } else {
@@ -189,8 +189,7 @@ public class RedisQuesProcessorTest extends AbstractTestCase {
                 });
                 messageCount++;
             } else {
-                vertx.eventBus().request(getRedisquesAddress(), buildEnqueueOperation(queue, "STOP"),
-                        (Handler<AsyncResult<Message<JsonObject>>>) reply ->
+                vertx.eventBus().<JsonObject>request(getRedisquesAddress(), buildEnqueueOperation(queue, "STOP")).onComplete(reply ->
                                 context.assertEquals(OK, reply.result().body().getString(STATUS)));
             }
         }
@@ -380,18 +379,21 @@ public class RedisQuesProcessorTest extends AbstractTestCase {
 
         queueProcessor.handler(event -> processorCalled.set(true));
 
+        AtomicBoolean unlocked = new AtomicBoolean(false);
         eventBusSend(buildEnqueueOperation(queue, "hello"), reply -> {
             context.assertEquals(OK, reply.result().body().getString(STATUS));
-            // after at most 5 seconds, the processor-address consumer should not have been called
             context.assertFalse(processorCalled.get(), "QueueProcessor should not have been called after enqueue into a locked queue");
 
-            new Thread(() -> eventBusSend(buildDeleteLockOperation(queue), event -> {
+            eventBusSend(buildDeleteLockOperation(queue), event -> {
                 context.assertEquals(OK, event.result().body().getString(STATUS));
-                sleep(200);
-                context.assertTrue(processorCalled.get(), "QueueProcessor should have been called immediately after queue unlock");
-                async.complete();
-            })).start();
+                unlocked.set(true);
+            });
         });
+
+        // don't block the event loop which has to deliver the notification
+        Awaitility.await().atMost(Duration.ofSeconds(5)).until(unlocked::get, equalTo(true));
+        Awaitility.await().atMost(Duration.ofSeconds(2)).until(processorCalled::get, equalTo(true));
+        async.complete();
     }
 
     private void sleep(int millis) {

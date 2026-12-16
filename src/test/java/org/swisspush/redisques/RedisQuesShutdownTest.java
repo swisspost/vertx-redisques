@@ -54,7 +54,7 @@ public class RedisQuesShutdownTest {
     public void tearDown() throws Exception {
         if (vertx != null) {
             CountDownLatch closed = new CountDownLatch(1);
-            vertx.close(ignored -> closed.countDown());
+            vertx.close().onComplete(ignored -> closed.countDown());
             assertTrue("Vert.x did not close", closed.await(3, TimeUnit.SECONDS));
         }
     }

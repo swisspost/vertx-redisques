@@ -138,7 +138,7 @@ public class QueueStatsService {
     private <CTX> void fetchQueueNamesAndSize(GetQueueStatsRequest<CTX> req, BiConsumer<Throwable, GetQueueStatsRequest<CTX>> onDone) {
         String filter = req.mentor.filter(req.mCtx);
         JsonObject operation = buildGetQueuesItemsCountOperation(filter);
-        eventBus.<JsonObject>request(redisquesAddress, operation, ev -> {
+        eventBus.<JsonObject>request(redisquesAddress, operation).onComplete(ev -> {
             if (ev.failed()) {
                 Throwable ex = exceptionFactory.newException("eventBus.request()", ev.cause());
                 assert ex != null;
@@ -382,14 +382,13 @@ public class QueueStatsService {
 
         Future<Void> execute() {
             // switch to a worker thread
-            return vertx.executeBlocking(promise -> {
-                dequeueStatisticCollector.setDequeueStatistic(queueName, dequeueStatistic).onComplete(event -> {
-                    if (event.failed()) {
-                        log.error("Future that should always succeed has failed, ignore it", event.cause());
-                    }
-                    promise.complete();
-                });
-            }, false);
+            return vertx.<Future<Void>>executeBlocking(() ->
+                    dequeueStatisticCollector.setDequeueStatistic(queueName, dequeueStatistic).<Void>transform(event -> {
+                        if (event.failed()) {
+                            log.error("Future that should always succeed has failed, ignore it", event.cause());
+                        }
+                        return Future.succeededFuture();
+                    }), false).compose(f -> f);
         }
     }
 

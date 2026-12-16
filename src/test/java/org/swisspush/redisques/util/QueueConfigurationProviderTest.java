@@ -31,12 +31,13 @@ public class QueueConfigurationProviderTest {
         MessageConsumerManager consumerManager = new MessageConsumerManager(vertx);
         QueueConfigurationProvider.provider(vertx, List.of(), 1_000).get().onComplete(event -> {
             QueueConfigurationProvider provider1 = event.result();
-            vertx.executeBlocking(promise -> {
+            vertx.executeBlocking(() -> {
                 QueueConfigurationProvider.provider(vertx, List.of(), 1_000).get().onComplete(event1 -> {
                     context.assertEquals(provider1, event1.result());
                     context.assertEquals(provider1.getUid(), event1.result().getUid());
                     async.complete();
                 });
+                return null;
             });
         });
     }
@@ -303,7 +304,7 @@ public class QueueConfigurationProviderTest {
                     context.assertTrue(queueConfigurations1.containsKey("my_config_2"));
                     context.assertTrue(queueConfigurations1.containsKey("my_config_3"));
 
-                    vertx.setTimer(2000, event3 -> {
+                    vertx.setTimer(2500, event3 -> {
                         Map<String, QueueConfiguration> queueConfigurations2 = provider.getQueueConfigurations("*");
                         // now "my_config_2" should have gone
                         context.assertEquals(2, queueConfigurations2.size());

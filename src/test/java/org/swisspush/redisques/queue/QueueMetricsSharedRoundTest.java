@@ -472,10 +472,10 @@ public class QueueMetricsSharedRoundTest {
                 return Future.succeededFuture(true);
             });
             doAnswer(invocation -> {
-                requests.add(new PendingRequest((String) invocation.getArgument(0), invocation.getArgument(1),
-                        invocation.getArgument(2)));
-                return null;
-            }).when(eventBus).request(anyString(), any(), any(Handler.class));
+                Promise<Message<JsonObject>> reply = Promise.promise();
+                requests.add(new PendingRequest((String) invocation.getArgument(0), invocation.getArgument(1), reply));
+                return reply.future();
+            }).when(eventBus).request(anyString(), any());
 
             RedisquesConfiguration configuration = mock(RedisquesConfiguration.class);
             when(configuration.getMicrometerMetricsEnabled()).thenReturn(true);
@@ -542,26 +542,25 @@ public class QueueMetricsSharedRoundTest {
             request.completed = true;
             Message<JsonObject> message = mock(Message.class);
             when(message.body()).thenReturn(body);
-            request.handler.handle(Future.succeededFuture(message));
+            request.reply.complete(message);
         }
 
         private void fail(PendingRequest request, String cause) {
             request.completed = true;
-            request.handler.handle(Future.failedFuture(cause));
+            request.reply.fail(cause);
         }
     }
 
     private static final class PendingRequest {
         private final String address;
         private final Object body;
-        private final Handler<AsyncResult<Message<JsonObject>>> handler;
+        private final Promise<Message<JsonObject>> reply;
         private boolean completed;
 
-        @SuppressWarnings("unchecked")
-        private PendingRequest(String address, Object body, Handler<?> handler) {
+        private PendingRequest(String address, Object body, Promise<Message<JsonObject>> reply) {
             this.address = address;
             this.body = body;
-            this.handler = (Handler<AsyncResult<Message<JsonObject>>>) handler;
+            this.reply = reply;
         }
     }
 }

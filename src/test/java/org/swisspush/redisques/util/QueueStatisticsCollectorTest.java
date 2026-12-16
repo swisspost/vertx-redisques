@@ -85,7 +85,7 @@ public class QueueStatisticsCollectorTest extends AbstractTestCase {
                 .withMeterRegistry(meterRegistry)
                 .build();
         redisQues.disableMigrationTool();
-        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             log.info("vert.x Deploy - {} was successful.", redisQues.getClass().getSimpleName());
             jedis = new Jedis("localhost", 6379, 5000);
@@ -101,7 +101,7 @@ public class QueueStatisticsCollectorTest extends AbstractTestCase {
         if (queueStatisticsCollector != null) {
             queueStatisticsCollector.stop();
         }
-        vertx.close(context.asyncAssertSuccess());
+        vertx.close().onComplete(context.asyncAssertSuccess());
     }
 
     /**

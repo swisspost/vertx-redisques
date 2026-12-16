@@ -64,7 +64,7 @@ public class DisableQueueNameEncodingTest extends AbstractTestCase {
         RedisQues redisQues = new RedisQues();
         redisQues.disableMigrationTool();
 
-        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        testVertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             log.info("vert.x Deploy - {} was successful.", redisQues.getClass().getSimpleName());
             jedis = new Jedis("localhost", 6379, 5000);
@@ -80,14 +80,14 @@ public class DisableQueueNameEncodingTest extends AbstractTestCase {
 
     @After
     public void tearDown(TestContext context) {
-        testVertx.undeploy(deploymentId, context.asyncAssertSuccess(Void -> {
-            testVertx.close(context.asyncAssertSuccess());
+        testVertx.undeploy(deploymentId).onComplete(context.asyncAssertSuccess(Void -> {
+            testVertx.close().onComplete(context.asyncAssertSuccess());
             context.async().complete();
         }));
     }
 
     protected void eventBusSend(JsonObject operation, Handler<AsyncResult<Message<JsonObject>>> handler) {
-        testVertx.eventBus().request(getRedisquesAddress(), operation, handler);
+        testVertx.eventBus().<JsonObject>request(getRedisquesAddress(), operation).onComplete(handler);
     }
 
     @Test

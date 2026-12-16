@@ -6,7 +6,6 @@ import com.hazelcast.config.NetworkConfig;
 import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.core.VertxOptions;
 import io.vertx.core.eventbus.Message;
 import io.vertx.core.eventbus.MessageConsumer;
 import io.vertx.core.json.JsonObject;
@@ -71,8 +70,8 @@ public class QueueOwnerShutdownClusterTest {
         int firstPort = ports[0];
         int secondPort = ports[1];
         String clusterName = "redisques-test-" + UUID.randomUUID();
-        ownerVertx = await(Vertx.clusteredVertx(clusterOptions(clusterName, firstPort, firstPort, secondPort)));
-        processorVertx = await(Vertx.clusteredVertx(clusterOptions(clusterName, secondPort, firstPort, secondPort)));
+        ownerVertx = await(clusteredVertx(clusterName, firstPort, firstPort, secondPort));
+        processorVertx = await(clusteredVertx(clusterName, secondPort, firstPort, secondPort));
 
         CountDownLatch firstDelivery = new CountDownLatch(1);
         AtomicReference<JsonObject> firstBody = new AtomicReference<>();
@@ -194,7 +193,7 @@ public class QueueOwnerShutdownClusterTest {
                 .asJsonObject();
     }
 
-    private static VertxOptions clusterOptions(String clusterName, int port, int firstPort, int secondPort) {
+    private static Future<Vertx> clusteredVertx(String clusterName, int port, int firstPort, int secondPort) {
         Config config = new Config().setClusterName(clusterName);
         NetworkConfig network = config.getNetworkConfig();
         network.setPort(port).setPortAutoIncrement(false);
@@ -204,12 +203,12 @@ public class QueueOwnerShutdownClusterTest {
         join.getTcpIpConfig().setEnabled(true)
                 .addMember("127.0.0.1:" + firstPort)
                 .addMember("127.0.0.1:" + secondPort);
-        return new VertxOptions().setClusterManager(new HazelcastClusterManager(config));
+        return Vertx.builder().withClusterManager(new HazelcastClusterManager(config)).buildClustered();
     }
 
     private static void awaitConsumerRegistration(MessageConsumer<?> consumer) throws Exception {
         CompletableFuture<Void> registration = new CompletableFuture<>();
-        consumer.completionHandler(result -> {
+        consumer.completion().onComplete(result -> {
             if (result.succeeded()) {
                 registration.complete(null);
             } else {

@@ -41,7 +41,7 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
 
     @After
     public void tearDown(TestContext context) {
-        vertx.close(context.asyncAssertSuccess());
+        vertx.close().onComplete(context.asyncAssertSuccess());
     }
 
     protected static void deployRedisques(TestContext context, int refreshPeriod, Handler<Void> onDeployed) {
@@ -54,7 +54,7 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
 
         RedisQues redisQues = new RedisQues();
         redisQues.disableMigrationTool();
-        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config), context.asyncAssertSuccess(event -> {
+        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(config)).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             keyspaceHelper =  redisQues.getKeyspaceHelper();
             log.info("vert.x Deploy - {} was successful.", redisQues.getClass().getSimpleName());
@@ -91,11 +91,11 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
             context.assertEquals("hello", queueValueInRedis);
 
             // Unregister the old processor before replying so it cannot receive a retry.
-            queueProcessor.unregister(context.asyncAssertSuccess(unregistered -> {
+            queueProcessor.unregister().onComplete(context.asyncAssertSuccess(unregistered -> {
                 message.reply(new JsonObject().put(STATUS, ERROR));
 
                 // Undeploy and redeploy on the same Vertx instance.
-                vertx.undeploy(deploymentId, context.asyncAssertSuccess(undeployed -> {
+                vertx.undeploy(deploymentId).onComplete(context.asyncAssertSuccess(undeployed -> {
                     // Keep the periodic check out of the way; this test triggers check explicitly.
                     deployRedisques(context, 60, deployed -> {
                         // The failed head is still persisted, but graceful undeploy removed its owner.
@@ -107,10 +107,10 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
                             context.assertEquals("check-queue", messageAfterRedeploy.body().getString("queue"));
                             context.assertEquals("hello", messageAfterRedeploy.body().getString("payload"));
                             messageAfterRedeploy.reply(new JsonObject().put(STATUS, OK));
-                            queueProcessorAfterRedeploy.unregister(context.asyncAssertSuccess(unregisteredProcessor -> async.complete()));
+                            queueProcessorAfterRedeploy.unregister().onComplete(context.asyncAssertSuccess(unregisteredProcessor -> async.complete()));
                         });
 
-                        queueProcessorAfterRedeploy.completionHandler(registered -> {
+                        queueProcessorAfterRedeploy.completion().onComplete(registered -> {
                             if (registered.failed()) {
                                 context.fail(registered.cause());
                                 return;
@@ -126,7 +126,7 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
             }));
         });
 
-        queueProcessor.completionHandler(registered -> {
+        queueProcessor.completion().onComplete(registered -> {
             if (registered.failed()) {
                 context.fail(registered.cause());
                 return;

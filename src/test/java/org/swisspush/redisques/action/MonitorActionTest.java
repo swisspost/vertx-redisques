@@ -4,7 +4,7 @@ import io.vertx.core.Future;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.eventbus.Message;
 import io.vertx.core.http.*;
-import io.vertx.core.http.impl.headers.HeadersMultiMap;
+import io.vertx.core.MultiMap;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.unit.junit.VertxUnitRunner;
 import org.junit.Before;
@@ -79,7 +79,7 @@ public class MonitorActionTest {
 
         clientRequest = Mockito.mock(HttpClientRequest.class);
         clientResponse = Mockito.mock(HttpClientResponse.class);
-        Mockito.when(clientRequest.headers()).thenReturn(new HeadersMultiMap());
+        Mockito.when(clientRequest.headers()).thenReturn(MultiMap.caseInsensitiveMultiMap());
         Mockito.when(clientRequest.response()).thenReturn(Future.succeededFuture(clientResponse));
 
         String expectedNoEmptyQueuesNoLimit = "{\n" +

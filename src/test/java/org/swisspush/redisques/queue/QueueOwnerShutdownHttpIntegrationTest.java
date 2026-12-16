@@ -304,7 +304,7 @@ public class QueueOwnerShutdownHttpIntegrationTest {
 
     private static void awaitConsumerRegistration(MessageConsumer<?> consumer) throws Exception {
         CompletableFuture<Void> registration = new CompletableFuture<>();
-        consumer.completionHandler(result -> {
+        consumer.completion().onComplete(result -> {
             if (result.succeeded()) {
                 registration.complete(null);
             } else {

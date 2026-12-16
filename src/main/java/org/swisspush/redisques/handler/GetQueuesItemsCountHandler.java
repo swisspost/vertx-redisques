@@ -205,7 +205,7 @@ public class GetQueuesItemsCountHandler implements Handler<AsyncResult<Response>
                 return p.future();
             }).compose((Void v) -> {
                 /*going to waste another threads time to produce those garbage objects*/
-                return vertx.executeBlocking((Promise<JsonObject> workerPromise) -> {
+                return vertx.<JsonObject>executeBlocking(() -> {
                     assert !Thread.currentThread().getName().toUpperCase().contains("EVENTLOOP");
                     long beginEpchMs = currentTimeMillis();
 
@@ -231,7 +231,7 @@ public class GetQueuesItemsCountHandler implements Handler<AsyncResult<Response>
                         log.debug("Creating JSON with {} entries did block this thread for {}ms",
                                 ctx.queueLengths.length, jsonCreateDurationMs);
                     }
-                    workerPromise.complete(obj);
+                    return obj;
                 }, false);
             }).onSuccess((JsonObject json) -> {
                 log.trace("call event.reply(json)");

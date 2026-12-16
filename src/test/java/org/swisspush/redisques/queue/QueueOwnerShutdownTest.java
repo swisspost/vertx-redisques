@@ -106,7 +106,7 @@ public class QueueOwnerShutdownTest {
                 processorRequestReceived.countDown();
             })));
         CountDownLatch processorRegistered = new CountDownLatch(1);
-        onContext(() -> processorConsumer.get().completionHandler(result -> {
+        onContext(() -> processorConsumer.get().completion().onComplete(result -> {
                 if (result.failed()) {
                     processorRegistrationFailure.set(result.cause());
                 }
@@ -166,7 +166,7 @@ public class QueueOwnerShutdownTest {
         } finally {
             if (vertx != null) {
                 CountDownLatch closed = new CountDownLatch(1);
-                vertx.close(ignored -> closed.countDown());
+                vertx.close().onComplete(ignored -> closed.countDown());
                 assertTrue("Vert.x did not close", closed.await(WAIT_SECONDS, TimeUnit.SECONDS));
             }
         }
@@ -553,7 +553,7 @@ public class QueueOwnerShutdownTest {
         CountDownLatch barrier = new CountDownLatch(1);
         ownerContext.runOnContext(ignored -> {
             stop.set(deadline == null ? registry.stop() : registry.stop(deadline));
-            vertx.executeBlocking(() -> null, true, result ->
+            vertx.executeBlocking(() -> null, true).onComplete(result ->
                     ownerContext.runOnContext(event -> barrier.countDown()));
         });
         await(barrier, "event-loop checkpoint after stop invocation");

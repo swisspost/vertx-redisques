@@ -49,7 +49,7 @@ public class RedisQuesTest extends AbstractTestCase {
 
     @After
     public void tearDown(TestContext context) {
-        vertx.close(context.asyncAssertSuccess());
+        vertx.close().onComplete(context.asyncAssertSuccess());
     }
 
     @Before
@@ -92,7 +92,7 @@ public class RedisQuesTest extends AbstractTestCase {
                 .withMeterRegistry(meterRegistry)
                 .build();
         redisQues.disableMigrationTool();
-        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(rqConfig.asJsonObject()), context.asyncAssertSuccess(event -> {
+        vertx.deployVerticle(redisQues, new DeploymentOptions().setConfig(rqConfig.asJsonObject())).onComplete(context.asyncAssertSuccess(event -> {
             deploymentId = event;
             keyspaceHelper =  redisQues.getKeyspaceHelper();
             log.info("vert.x Deploy - {} was successful.", redisQues.getClass().getSimpleName());

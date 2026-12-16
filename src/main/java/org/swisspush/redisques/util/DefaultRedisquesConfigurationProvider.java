@@ -6,8 +6,8 @@ import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.eventbus.Message;
 import io.vertx.core.eventbus.MessageConsumer;
-import io.vertx.core.impl.ContextInternal;
-import io.vertx.core.impl.VertxInternal;
+import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.json.JsonObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -92,7 +92,7 @@ public class DefaultRedisquesConfigurationProvider implements RedisquesConfigura
                             log.info("Received configurations update");
                             setConfigurationValues(event.body(), false);
                         });
-                consumer.completionHandler(registration -> {
+                consumer.completion().onComplete(registration -> {
                     synchronized (DefaultRedisquesConfigurationProvider.this) {
                         if (registration.succeeded()) {
                             configurationUpdatedConsumer = consumer;

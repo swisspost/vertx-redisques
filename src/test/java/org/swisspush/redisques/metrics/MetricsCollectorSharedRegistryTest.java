@@ -64,15 +64,12 @@ public class MetricsCollectorSharedRegistryTest {
         List<Long> returnedCounts = Arrays.asList(500L, 20000L);
         AtomicInteger countRequest = new AtomicInteger();
         doAnswer(invocation -> {
-            Handler<AsyncResult<Message<JsonObject>>> replyHandler = invocation.getArgument(2);
             Message<JsonObject> reply = mock(Message.class);
             when(reply.body()).thenReturn(new JsonObject()
                     .put(STATUS, OK)
                     .put(VALUE, returnedCounts.get(countRequest.getAndIncrement())));
-            replyHandler.handle(Future.succeededFuture(reply));
-            return null;
-        }).when(eventBus).request(eq(ADDRESS), any(JsonObject.class),
-                org.mockito.ArgumentMatchers.<Handler<AsyncResult<Message<JsonObject>>>>any());
+            return Future.succeededFuture(reply);
+        }).when(eventBus).request(eq(ADDRESS), any(JsonObject.class));
 
         MetricsCollector collectorA = new MetricsCollector(vertx, keyspaceHelperA, IDENTIFIER,
                 meterRegistry, lock, 10);

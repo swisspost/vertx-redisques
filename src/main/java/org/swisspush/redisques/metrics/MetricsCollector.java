@@ -115,7 +115,7 @@ public class MetricsCollector {
             }
             if(lockEvent.result()) {
                 log.info("About to update queues count with lock {}", UPDATE_ACTIVE_QUEUES_LOCK);
-                vertx.eventBus().request(keyspaceHelper.getAddress(), buildGetQueuesCountOperation(), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                vertx.eventBus().<JsonObject>request(keyspaceHelper.getAddress(), buildGetQueuesCountOperation()).onComplete(reply -> {
                     if (reply.failed()) {
                         log.warn("TODO error handling", reply.cause());
                     } else if (reply.succeeded() && OK.equals(reply.result().body().getString(STATUS))) {
@@ -145,7 +145,7 @@ public class MetricsCollector {
             }
             if(lockEvent.result()) {
                 log.info("About to update max queue size with lock {}", UPDATE_MAX_QUEUE_SIZE_LOCK);
-                vertx.eventBus().request(keyspaceHelper.getAddress(), buildMonitorOperation(true, 1), (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                vertx.eventBus().<JsonObject>request(keyspaceHelper.getAddress(), buildMonitorOperation(true, 1)).onComplete(reply -> {
                     if (reply.failed()) {
                         log.warn("TODO error handling", reply.cause());
                     } else if (reply.succeeded() && OK.equals(reply.result().body().getString(STATUS))) {
@@ -175,7 +175,7 @@ public class MetricsCollector {
             }
             if(lockEvent.result()) {
                 log.info("About to queue state count with lock {}", UPDATE_QUEUE_STATE_COUNT_LOCK);
-                vertx.eventBus().request(keyspaceHelper.getMetricsCollectorAddress(), null, (Handler<AsyncResult<Message<JsonObject>>>) reply -> {
+                vertx.eventBus().<JsonObject>request(keyspaceHelper.getMetricsCollectorAddress(), null).onComplete(reply -> {
                     if (reply.failed()) {
                         log.warn("TODO error handling", reply.cause());
                     } else {
@@ -196,7 +196,7 @@ public class MetricsCollector {
 
     Future<Void> requestMyQueuesStateCount(Consumer<JsonObject> applyResult) {
         Promise<Void> promise = Promise.promise();
-        vertx.eventBus().request(keyspaceHelper.getMetricsCollectorAddress(), null, reply -> {
+        vertx.eventBus().request(keyspaceHelper.getMetricsCollectorAddress(), null).onComplete(reply -> {
             if (reply.failed()) {
                 log.warn("Failed to gather queue state count from {}", keyspaceHelper.getMetricsCollectorAddress(), reply.cause());
             } else {

@@ -117,7 +117,7 @@ public class GetQueueRunningStatesAction implements QueueAction {
         JsonObject requestJsonObject = new JsonObject()
                 .put("reply", replyAddress)
                 .put(RedisquesAPI.GET_QUEUE_RUNNING_STATES_LAST_UPDATE_WITHIN_MS, lastUpdateWithInMs);
-        consumer.completionHandler(ar -> {
+        consumer.completion().onComplete(ar -> {
             if (ar.succeeded()) {
                 long effectTimeout = timeoutMs;
                 if (effectTimeout <= 0) {

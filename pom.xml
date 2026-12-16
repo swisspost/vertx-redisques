@@ -2,7 +2,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>org.swisspush</groupId>
     <artifactId>redisques</artifactId>
-    <version>4.1.61-SNAPSHOT</version>
+    <version>5.0.0-SNAPSHOT</version>
     <name>redisques</name>
     <description>
         A highly scalable redis-persistent queuing system for vertx
@@ -121,6 +121,12 @@
             <groupId>io.vertx</groupId>
             <artifactId>vertx-hazelcast</artifactId>
             <version>${vertx.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.hazelcast</groupId>
+            <artifactId>hazelcast</artifactId>
+            <version>${hazelcast.test.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -396,7 +402,7 @@
         </profile>
     </profiles>
     <properties>
-        <vertx.version>4.5.23</vertx.version>
+        <vertx.version>5.2.3</vertx.version>
         <micrometer.version>1.15.2</micrometer.version>
         <slf4j.version>2.0.10</slf4j.version>
         <log4j.version>2.20.0</log4j.version>
@@ -408,6 +414,10 @@
         <rest-assured.version>5.4.0</rest-assured.version>
         <commons-coded.version>1.16.0</commons-coded.version>
         <jackson-databind.version>2.18.11</jackson-databind.version>
+        <!-- Test-only: vertx-hazelcast (${vertx.version}) transitively pulls Hazelcast 5.6.0, which is compiled for
+             Java 17 (class file version 61). This project builds with Java 11 (version 55), so compiling the tests
+             fails with "bad class file ... wrong version 61.0, should be 55.0". 5.3.8 is Java 11 compatible. -->
+        <hazelcast.test.version>5.3.8</hazelcast.test.version>
         <project.build.sourceEncoding>UTF8</project.build.sourceEncoding>
     </properties>
 </project>
