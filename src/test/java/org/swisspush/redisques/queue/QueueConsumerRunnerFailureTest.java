@@ -24,7 +24,7 @@ import org.swisspush.redisques.util.ShutdownDeadline;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-
+import java.util.function.BooleanSupplier;
 import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -133,7 +133,7 @@ public class QueueConsumerRunnerFailureTest {
         assertEquals(QueueState.READY, state().getState());
         assertEquals(0L, state().getQueueItemSizeCounter());
         verify(redisService, never()).lindex(anyString(), anyString());
-        verify(redisService, never()).lpop(anyList(), any());
+        verify(redisService, never()).removeHeadIfUnchanged(anyString(), anyList(), any());
     }
 
     /**
@@ -152,7 +152,7 @@ public class QueueConsumerRunnerFailureTest {
         assertEquals(QueueState.READY, state().getState());
         assertEquals(5L, state().getQueueItemSizeCounter());
         verify(redisService, never()).lindex(anyString(), anyString());
-        verify(redisService, never()).lpop(anyList(), any());
+        verify(redisService, never()).removeHeadIfUnchanged(anyString(), anyList(), any());
     }
 
     @Test
@@ -165,7 +165,7 @@ public class QueueConsumerRunnerFailureTest {
 
         assertEquals(QueueState.READY, state().getState());
         assertEquals(5L, state().getQueueItemSizeCounter());
-        verify(redisService, never()).lpop(anyList(), any());
+        verify(redisService, never()).removeHeadIfUnchanged(anyString(), anyList(), any());
     }
 
     @Test
@@ -274,7 +274,7 @@ public class QueueConsumerRunnerFailureTest {
         assertFalse("failed stale LLEN reply must not recreate a removed queue",
                 runner.getMyQueues().containsKey(QUEUE));
         verify(redisService, never()).lindex(anyString(), anyString());
-        verify(redisService, never()).lpop(anyList(), any());
+        verify(redisService, never()).removeHeadIfUnchanged(anyString(), anyList(), any());
     }
 
     /**
@@ -310,7 +310,7 @@ public class QueueConsumerRunnerFailureTest {
         assertFalse(replacementConsume.isComplete());
         runner.consume(QUEUE);
         verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
-        verify(redisService, never()).lpop(anyList(), any());
+        verify(redisService, never()).removeHeadIfUnchanged(anyString(), anyList(), any());
     }
 
     private void mockLockedQueue() {
@@ -436,7 +436,7 @@ public class QueueConsumerRunnerFailureTest {
         assertEquals(QueueState.READY, state().getState());
         assertEquals(5L, state().getQueueItemSizeCounter());
         verify(redisService, never()).lindex(anyString(), anyString());
-        verify(redisService, never()).lpop(anyList(), any());
+        verify(redisService, never()).removeHeadIfUnchanged(anyString(), anyList(), any());
     }
 
     /**
@@ -472,7 +472,7 @@ public class QueueConsumerRunnerFailureTest {
         assertEquals(5L, state().getQueueItemSizeCounter());
         verify(redisService, times(1)).llen(QUEUE_KEY);
         verify(redisService, never()).lindex(anyString(), anyString());
-        verify(redisService, never()).lpop(anyList(), any());
+        verify(redisService, never()).removeHeadIfUnchanged(anyString(), anyList(), any());
     }
 
     @Test
@@ -711,6 +711,72 @@ public class QueueConsumerRunnerFailureTest {
 
         runner.consume(QUEUE);
         verify(redisService, times(2)).lindex(QUEUE_KEY, "0");
+    }
+
+    @Test
+    public void failedAcknowledgementWhileDispatchIsBlockedMustNotLeaveQueueConsumingForever() {
+        Response message = stringResponse("{}");
+        when(redisService.lindex(QUEUE_KEY, "0")).thenReturn(Future.succeededFuture(message), Future.succeededFuture());
+        Promise<Long> acknowledgement = Promise.promise();
+        when(redisService.removeHeadIfUnchanged(eq(QUEUE_KEY), anyList(), any())).thenAnswer(invocation -> {
+            invocation.<BooleanSupplier>getArgument(2).getAsBoolean();
+            return acknowledgement.future();
+        });
+        when(redisService.zadd(any(), eq(QUEUE), anyString())).thenReturn(Future.succeededFuture());
+        when(configurationProvider.configuration().getProcessorAddress()).thenReturn("processor");
+        when(configurationProvider.configuration().getProcessorTimeout()).thenReturn(1000);
+        doAnswer(invocation -> {
+            invocation.<Handler<Void>>getArgument(0).handle(null);
+            return null;
+        }).when(vertx).runOnContext(any());
+        List<Handler<AsyncResult<Message<JsonObject>>>> processorReplyHandlers = new ArrayList<>();
+        doAnswer(invocation -> {
+            processorReplyHandlers.add(invocation.getArgument(3));
+            return eventBus;
+        }).when(eventBus).request(eq("processor"), any(), any(DeliveryOptions.class), any());
+        @SuppressWarnings("unchecked")
+        Message<JsonObject> processorReply = mock(Message.class);
+        when(processorReply.body()).thenReturn(new JsonObject().put("status", "ok"));
+
+        Future<Void> consume = runner.consume(QUEUE);
+        processorReplyHandlers.get(0).handle(Future.succeededFuture(processorReply));
+        verify(redisService).removeHeadIfUnchanged(eq(QUEUE_KEY), anyList(), any());
+
+        // the queue gets blocked while the acknowledgement is in flight, then the acknowledgement fails
+        Future<Void> drained = runner.blockQueueAndDrain(QUEUE);
+        assertFalse(drained.isComplete());
+        acknowledgement.fail(FAILURE_MESSAGE);
+        assertCompletedSuccessfully(consume);
+        assertTrue("an unconfirmed removal is reported to the drain", drained.failed());
+        runner.allowQueueDispatch(QUEUE);
+
+        assertEquals("a failed acknowledgement must not leave the queue CONSUMING, nothing would ever read it again",
+                QueueState.READY, state().getState());
+        assertCompletedSuccessfully(runner.consume(QUEUE));
+        verify(redisService, times(2)).lindex(QUEUE_KEY, "0");
+    }
+
+    @Test
+    public void consumeAdoptsQueueOwnedByMeWithoutLocalState() {
+        runner.getMyQueues().remove(QUEUE);
+        when(redisService.lindex(QUEUE_KEY, "0")).thenReturn(Future.succeededFuture());
+
+        assertCompletedSuccessfully(runner.consume(QUEUE));
+
+        verify(redisService).lindex(QUEUE_KEY, "0");
+        assertNotNull("the queue must be tracked again", state());
+        assertEquals(QueueState.READY, state().getState());
+    }
+
+    @Test
+    public void consumeDoesNotAdoptQueueWhileDispatchIsBlocked() {
+        runner.getMyQueues().remove(QUEUE);
+        runner.blockQueueAndDrain(QUEUE);
+
+        assertCompletedSuccessfully(runner.consume(QUEUE));
+
+        assertNull(state());
+        verify(redisService, never()).lindex(anyString(), anyString());
     }
 
     private void assertRegistrationFailureCompletes() {

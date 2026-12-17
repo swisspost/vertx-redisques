@@ -165,6 +165,56 @@ public class RedisOwnershipOperationsTest {
         verify(connection, never()).batch(anyList());
     }
 
+    @Test
+    public void removeHeadIfUnchangedUsesSingleKeyAndPassesDigests() {
+        Response removed = mock(Response.class);
+        when(removed.toLong()).thenReturn(2L);
+        when(redisAPI.eval(anyList())).thenReturn(Future.succeededFuture(removed));
+
+        Future<Long> result = redisService.removeHeadIfUnchanged("queue:key", Arrays.asList("d1", "d2"), () -> true);
+
+        assertTrue(result.succeeded());
+        assertEquals(Long.valueOf(2L), result.result());
+        List<String> args = capturedEvalArgs();
+        assertEquals(Arrays.asList("1", "queue:key", "2", "d1", "d2"), args.subList(1, args.size()));
+        assertTrue(args.get(0).contains("redis.sha1hex(items[i]) ~= ARGV[i + 1]"));
+        assertTrue(args.get(0).contains("redis.call('LTRIM', KEYS[1], count, -1)"));
+    }
+
+    @Test
+    public void removeHeadIfUnchangedWithoutItemsDoesNotCallRedis() {
+        Future<Long> result = redisService.removeHeadIfUnchanged("queue:key", Collections.emptyList(), () -> true);
+
+        assertEquals(Long.valueOf(0L), result.result());
+        verify(redisAPI, never()).eval(anyList());
+    }
+
+    @Test
+    public void guardedHeadRemovalDoesNotSubmitWhenGuardTurnsFalseWhileRedisIsResolving() {
+        Promise<RedisAPI> redisPromise = Promise.promise();
+        when(redisProvider.redis()).thenReturn(redisPromise.future());
+        AtomicBoolean maySubmit = new AtomicBoolean(true);
+
+        Future<Long> result = redisService.removeHeadIfUnchanged("queue:key", Collections.singletonList("d1"), maySubmit::get);
+        maySubmit.set(false);
+        redisPromise.complete(redisAPI);
+
+        assertTrue(result.failed());
+        assertTrue(result.cause().getMessage().contains("Head removal submission denied"));
+        verify(redisAPI, never()).eval(anyList());
+    }
+
+    @Test
+    public void itemDigestIsTakenFromRawBytesSoItemsWhichAreNotUtf8StillMatch() {
+        byte[] notUtf8 = new byte[]{(byte) 0xC3, (byte) 0x28, 'a'};
+        Response item = mock(Response.class);
+        when(item.toBytes()).thenReturn(notUtf8);
+        when(item.toString()).thenReturn(new String(notUtf8, java.nio.charset.StandardCharsets.UTF_8));
+
+        assertEquals(RedisService.sha1Hex(notUtf8), RedisService.itemDigest(item));
+        assertEquals("a9993e364706816aba3e25717850c26c9cd0d89d", RedisService.sha1Hex("abc".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
     private List<String> capturedEvalArgs() {
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<String>> captor = ArgumentCaptor.forClass((Class) List.class);

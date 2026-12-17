@@ -191,7 +191,7 @@ public class QueueConsumerRunner {
         }
         final Promise<Void> promise = Promise.promise();
         promise.future().onComplete(result -> finishConsume(queueName, result.failed() ? result.cause() : null));
-        final QueueProcessingState initialQueueState = myQueues.get(queueName);
+        final ObservedQueueState initialQueueState = new ObservedQueueState(myQueues.get(queueName));
         log.debug("RedisQues Requested to consume queue {}", queueName);
         // Make sure that I am still the registered consumer
         refreshRegistrationAndGet(queueName).onComplete(event1 -> {
@@ -210,9 +210,12 @@ public class QueueConsumerRunner {
                 if (keyspaceHelper.getVerticleUid().equals(consumer)) {
                     QueueProcessingState queueProcessingState = myQueues.get(queueName);
                     if (queueProcessingState == null) {
-                        log.trace("RedisQues Queue {} is already being consumed or handed by other consumer", queueName);
-                        promise.complete();
-                        return;
+                        // The ownership is mine, so nobody else consumes this queue. A missing local state only means that it
+                        // was dropped while the ownership was released and acquired again; ignoring the request would leave the
+                        // queue unconsumed for as long as notifications keep extending the lease.
+                        log.warn("Received request to consume from a queue I did not know about: {}", queueName);
+                        setMyQueuesStateReadyUnlessConsuming(queueName);
+                        queueProcessingState = myQueues.get(queueName);
                     }
                     QueueState state = queueProcessingState.getState();
                     log.trace("RedisQues consumer: {} queue: {} state: {}", consumer, queueName, state);
@@ -257,9 +260,7 @@ public class QueueConsumerRunner {
                 } else {
                     // Somehow registration changed. Let's renotify.
                     log.trace("Registration for queue {} has changed to {}", queueName, consumer);
-                    if (initialQueueState != null) {
-                        myQueues.remove(queueName, initialQueueState);
-                    }
+                    removeMyQueuesStateIfUnchanged(queueName, initialQueueState);
                     // This queue is not owned by this instance; removing it from the local dequeue statistics cache.
                     queueStatsService.dequeueStatisticRemoveFromLocal(queueName);
                     notifyConsumer(queueName).onComplete(notifyConsumerEvent -> {
@@ -501,7 +502,7 @@ public class QueueConsumerRunner {
         return promise.future();
     }
 
-    private Future<Void> processMessage(String queueName, String message, int messageSize, final boolean batchQueue,
+    private Future<Void> processMessage(String queueName, String message, List<String> itemDigests, final boolean batchQueue,
                                         final QueueProcessingState consumingState) {
         Promise<Void> promise = Promise.promise();
         String queueKey = keyspaceHelper.getQueuesPrefix() + queueName;
@@ -513,32 +514,38 @@ public class QueueConsumerRunner {
             int retryInterval = updateQueueFailureCountAndGetRetryInterval(queueName, processResult.getKey());
 
             if (processResult.getKey()) {
-                // Remove the processed message from the queue
-                log.trace("RedisQues read queue lmpop: {}", queueKey);
-                AtomicBoolean lpopSubmitted = new AtomicBoolean();
-                redisService.lpop(List.of(queueKey, String.valueOf(messageSize)), () -> {
+                // Remove the processed message from the queue, but only while it still is the head of the queue.
+                // A plain LPOP would remove the next, never delivered item whenever the same head was acknowledged twice.
+                log.trace("RedisQues remove processed items from queue: {}", queueKey);
+                AtomicBoolean removalSubmitted = new AtomicBoolean();
+                redisService.removeHeadIfUnchanged(queueKey, itemDigests, () -> {
                     if (isDeadlineExpired()) {
                         return false;
                     }
-                    lpopSubmitted.set(true);
+                    removalSubmitted.set(true);
                     submittedDequeues.add(queueName);
                     return true;
-                }).onComplete(jsonAnswer -> {
+                }).onComplete(removeAnswer -> {
                     submittedDequeues.remove(queueName);
-                    if (jsonAnswer.failed()) {
-                        log.error("Failed to pop from queue '{}'", queueName, jsonAnswer.cause());
-                        if (lpopSubmitted.get()) {
+                    if (removeAnswer.failed()) {
+                        log.error("Failed to remove processed items from queue '{}'", queueName, removeAnswer.cause());
+                        if (removalSubmitted.get()) {
                             uncertainDequeues.add(queueName);
                         }
-                        promise.fail(jsonAnswer.cause());
+                        promise.fail(removeAnswer.cause());
                         return;
                     }
                     if (!deadlineExpired) {
                         uncertainDequeues.remove(queueName);
                     }
 
-                    metrics.dequeueCounterIncrement();
-                    log.debug("RedisQues Message removed, queue {} is ready again", queueName);
+                    if (removeAnswer.result() > 0) {
+                        metrics.dequeueCounterIncrement();
+                        log.debug("RedisQues Message removed, queue {} is ready again", queueName);
+                    } else {
+                        // the same head was delivered more than once (e.g. after an ownership change); the other delivery already removed it
+                        log.warn("RedisQues processed items are no longer at the head of queue {}, nothing removed", queueName);
+                    }
                     setMyQueuesStateIfCurrent(queueName, consumingState, QueueState.READY);
                     if (shouldStopDispatching(queueName)) {
                         promise.complete();
@@ -663,6 +670,7 @@ public class QueueConsumerRunner {
                 Response response = answer.result();
                 log.trace("RedisQues read queue lrange item size: {}", response.size());
                 JsonArray itemsJsonArray = new JsonArray();
+                List<String> itemDigests = new ArrayList<>();
                 String batchMethod = null;
                 String batchUri = null;
                 int batchSize = 0;
@@ -693,9 +701,10 @@ public class QueueConsumerRunner {
                         break;
                     }
                     itemsJsonArray.add(item);
+                    itemDigests.add(RedisService.itemDigest(res));
                     batchSize++;
                 }
-                processMessage(queueName, itemsJsonArray.toString(), batchSize, true, consumingState).onComplete(processMessageAnswer -> {
+                processMessage(queueName, itemsJsonArray.toString(), itemDigests, true, consumingState).onComplete(processMessageAnswer -> {
                     if (processMessageAnswer.failed()) {
                         log.error("Failed to process queue '{}'", queueName, processMessageAnswer.cause());
                         promise.fail(processMessageAnswer.cause());
@@ -791,7 +800,7 @@ public class QueueConsumerRunner {
                     promise.complete();
                     return;
                 }
-                processMessage(queueName, response.toString(), 1, false, consumingState).onComplete(processMessageAnswer -> {
+                processMessage(queueName, response.toString(), List.of(RedisService.itemDigest(response)), false, consumingState).onComplete(processMessageAnswer -> {
                     if (processMessageAnswer.failed()) {
                         log.error("Failed to process queue '{}'", queueName, processMessageAnswer.cause());
                         promise.fail(processMessageAnswer.cause());
@@ -845,6 +854,10 @@ public class QueueConsumerRunner {
         log.trace("RedsQues reschedule after failure for queue: {}", queueName);
         synchronized (lifecycleLock) {
             if (stopping || blockedQueues.contains(queueName)) {
+                if (!stopping) {
+                    // No retry is scheduled while the queue is blocked, so nothing would ever read it again.
+                    resetQueueStateToReadyIfCurrent(queueName, failedState);
+                }
                 return;
             }
             long timerId = vertx.setTimer(retryInSeconds * 1000L, firedTimerId -> {
@@ -1043,6 +1056,66 @@ public class QueueConsumerRunner {
             promise.complete();
         }
         return promise.future();
+    }
+
+    /**
+     * The local state of a queue as it was when an answer about its owner was requested. The state object alone
+     * does not tell whether the answer is still current: acquiring the queue again keeps the object of an operation
+     * which is still in flight, see {@link QueueProcessingState#getAcquisitionGeneration()}.
+     */
+    static final class ObservedQueueState {
+        private final QueueProcessingState state;
+        private final long acquisitionGeneration;
+
+        ObservedQueueState(QueueProcessingState state) {
+            this.state = state;
+            this.acquisitionGeneration = state == null ? 0 : state.getAcquisitionGeneration();
+        }
+
+        private boolean isCurrent(QueueProcessingState actual) {
+            return state != null && actual == state && actual.getAcquisitionGeneration() == acquisitionGeneration;
+        }
+    }
+
+    /**
+     * Removes the local state of a queue which another consumer was reported to own. Only the observed state is
+     * removed. A different one, or the same one after this node acquired the queue again, belongs to a queue that
+     * this node owns and may have a dispatch in flight: removing it would stop the renewal of the ownership while
+     * the item is still being processed, and the next notification would dispatch the same item again.
+     *
+     * @return true if the state was removed
+     */
+    boolean removeMyQueuesStateIfUnchanged(String queueName, ObservedQueueState observed) {
+        if (observed == null) {
+            return false;
+        }
+        boolean[] removed = {false};
+        myQueues.computeIfPresent(queueName, (name, actual) -> {
+            if (observed.isCurrent(actual)) {
+                removed[0] = true;
+                return null;
+            }
+            return actual;
+        });
+        return removed[0];
+    }
+
+    /**
+     * Marks a newly acquired queue as READY. An existing CONSUMING state is kept: it belongs to an operation
+     * that is still in flight, and replacing it would let a second operation run against the same head item.
+     */
+    void setMyQueuesStateReadyUnlessConsuming(String queueName) {
+        myQueues.compute(queueName, (s, queueProcessingState) -> {
+            if (null == queueProcessingState) {
+                return new QueueProcessingState(QueueState.READY, 0);
+            }
+            queueProcessingState.acquiredAgain();
+            if (queueProcessingState.getState() == QueueState.CONSUMING) {
+                return queueProcessingState;
+            }
+            queueProcessingState.setState(QueueState.READY);
+            return queueProcessingState;
+        });
     }
 
     /**
