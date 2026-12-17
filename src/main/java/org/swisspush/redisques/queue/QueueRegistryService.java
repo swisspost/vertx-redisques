@@ -631,10 +631,10 @@ public class QueueRegistryService {
                 queueNames.size(), consumerLockTime);
         final String consumersPrefix = keyspaceHelper.getConsumersPrefix();
         List<Future<Boolean>> renewals = new ArrayList<>(queueNames.size());
-        Map<String, QueueProcessingState> expectedStates = new HashMap<>();
+        Map<String, QueueConsumerRunner.ObservedQueueState> expectedStates = new HashMap<>();
         for (String queueName : queueNames) {
             String consumerKey = consumersPrefix + queueName;
-            expectedStates.put(queueName, queueConsumerRunner.getMyQueues().get(queueName));
+            expectedStates.put(queueName, new QueueConsumerRunner.ObservedQueueState(queueConsumerRunner.getMyQueues().get(queueName)));
             renewals.add(redisService.renewOwnership(consumerKey, keyspaceHelper.getVerticleUid(),
                     1000L * consumerLockTime, this::isRenewalAdmissionAllowed));
             metrics.perQueueMetricsRefresh(queueName);
@@ -651,8 +651,8 @@ public class QueueRegistryService {
                 if (Boolean.TRUE.equals(renewed)) {
                     queueConsumerRunner.updateLastRefreshRegistrationTimeStamp(queueName);
                 } else {
-                    QueueProcessingState expectedState = expectedStates.get(queueName);
-                    if (expectedState != null && queueConsumerRunner.getMyQueues().remove(queueName, expectedState)) {
+                    QueueConsumerRunner.ObservedQueueState expectedState = expectedStates.get(queueName);
+                    if (queueConsumerRunner.removeMyQueuesStateIfUnchanged(queueName, expectedState)) {
                         queueStatsService.dequeueStatisticRemoveFromLocal(queueName);
                     }
                 }
@@ -762,7 +762,7 @@ public class QueueRegistryService {
                     Map<String, QueueProcessingState> mapPerSet = iter.next();
                     List<String> queueNames = new ArrayList<>(RedisService.MAX_COMMANDS_IN_BATCH);
                     // the states this ownership check is about, a replaced state belongs to a newer operation
-                    Map<String, CheckedQueueState> checkedStates = new HashMap<>();
+                    Map<String, QueueConsumerRunner.ObservedQueueState> checkedStates = new HashMap<>();
                     for (Map.Entry<String, QueueProcessingState> entry : mapPerSet.entrySet()) {
                         QueueProcessingState state = entry.getValue();
                         if (state.getState() != QueueState.CONSUMING) {
@@ -770,7 +770,7 @@ public class QueueRegistryService {
                             continue;
                         }
                         queueNames.add(entry.getKey());
-                        checkedStates.put(entry.getKey(), new CheckedQueueState(queueConsumerRunner.getMyQueues().get(entry.getKey())));
+                        checkedStates.put(entry.getKey(), new QueueConsumerRunner.ObservedQueueState(queueConsumerRunner.getMyQueues().get(entry.getKey())));
                     }
                     if (queueNames.isEmpty()) {
                         log.trace("nothing to be done for this entry");
@@ -844,42 +844,13 @@ public class QueueRegistryService {
     }
 
     /**
-     * The state of a queue as it was when its owner was requested. The state object alone is not enough to tell
-     * whether the answer is still current: acquiring the queue again keeps the object of an operation in flight.
+     * Drops the local state of queues which another consumer owns, see
+     * {@link QueueConsumerRunner#removeMyQueuesStateIfUnchanged(String, QueueConsumerRunner.ObservedQueueState)}.
      */
-    static final class CheckedQueueState {
-        private final QueueProcessingState state;
-        private final long acquisitionGeneration;
-
-        CheckedQueueState(QueueProcessingState state) {
-            this.state = state;
-            this.acquisitionGeneration = state == null ? 0 : state.getAcquisitionGeneration();
-        }
-
-        boolean isCurrent(QueueProcessingState actual) {
-            return state != null && actual == state && actual.getAcquisitionGeneration() == acquisitionGeneration;
-        }
-    }
-
-    /**
-     * Drops the local state of queues which another consumer owns. Only the state which was checked is dropped:
-     * a different one, or the same one after the queue was acquired again, belongs to a queue that this node owns
-     * again and may have a dispatch in flight. Dropping it would stop the renewal of the ownership while the item
-     * is still being processed, and the next notification would dispatch the same item again.
-     */
-    Future<Void> removeQueuesOwnedByOthers(List<String> queueNames, Map<String, CheckedQueueState> checkedStates) {
+    Future<Void> removeQueuesOwnedByOthers(List<String> queueNames, Map<String, QueueConsumerRunner.ObservedQueueState> checkedStates) {
         List<Future<?>> futures = new ArrayList<>(queueNames.size());
         for (String queue : queueNames) {
-            CheckedQueueState checked = checkedStates.get(queue);
-            boolean[] removed = {false};
-            queueConsumerRunner.getMyQueues().computeIfPresent(queue, (name, actual) -> {
-                if (checked != null && checked.isCurrent(actual)) {
-                    removed[0] = true;
-                    return null;
-                }
-                return actual;
-            });
-            if (!removed[0]) {
+            if (!queueConsumerRunner.removeMyQueuesStateIfUnchanged(queue, checkedStates.get(queue))) {
                 log.debug("RedisQues Keeping queue {}, its local state changed while checking the owner", queue);
                 continue;
             }

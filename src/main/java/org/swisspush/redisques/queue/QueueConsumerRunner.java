@@ -191,7 +191,7 @@ public class QueueConsumerRunner {
         }
         final Promise<Void> promise = Promise.promise();
         promise.future().onComplete(result -> finishConsume(queueName, result.failed() ? result.cause() : null));
-        final QueueProcessingState initialQueueState = myQueues.get(queueName);
+        final ObservedQueueState initialQueueState = new ObservedQueueState(myQueues.get(queueName));
         log.debug("RedisQues Requested to consume queue {}", queueName);
         // Make sure that I am still the registered consumer
         refreshRegistrationAndGet(queueName).onComplete(event1 -> {
@@ -260,9 +260,7 @@ public class QueueConsumerRunner {
                 } else {
                     // Somehow registration changed. Let's renotify.
                     log.trace("Registration for queue {} has changed to {}", queueName, consumer);
-                    if (initialQueueState != null) {
-                        myQueues.remove(queueName, initialQueueState);
-                    }
+                    removeMyQueuesStateIfUnchanged(queueName, initialQueueState);
                     // This queue is not owned by this instance; removing it from the local dequeue statistics cache.
                     queueStatsService.dequeueStatisticRemoveFromLocal(queueName);
                     notifyConsumer(queueName).onComplete(notifyConsumerEvent -> {
@@ -1058,6 +1056,48 @@ public class QueueConsumerRunner {
             promise.complete();
         }
         return promise.future();
+    }
+
+    /**
+     * The local state of a queue as it was when an answer about its owner was requested. The state object alone
+     * does not tell whether the answer is still current: acquiring the queue again keeps the object of an operation
+     * which is still in flight, see {@link QueueProcessingState#getAcquisitionGeneration()}.
+     */
+    static final class ObservedQueueState {
+        private final QueueProcessingState state;
+        private final long acquisitionGeneration;
+
+        ObservedQueueState(QueueProcessingState state) {
+            this.state = state;
+            this.acquisitionGeneration = state == null ? 0 : state.getAcquisitionGeneration();
+        }
+
+        private boolean isCurrent(QueueProcessingState actual) {
+            return state != null && actual == state && actual.getAcquisitionGeneration() == acquisitionGeneration;
+        }
+    }
+
+    /**
+     * Removes the local state of a queue which another consumer was reported to own. Only the observed state is
+     * removed. A different one, or the same one after this node acquired the queue again, belongs to a queue that
+     * this node owns and may have a dispatch in flight: removing it would stop the renewal of the ownership while
+     * the item is still being processed, and the next notification would dispatch the same item again.
+     *
+     * @return true if the state was removed
+     */
+    boolean removeMyQueuesStateIfUnchanged(String queueName, ObservedQueueState observed) {
+        if (observed == null) {
+            return false;
+        }
+        boolean[] removed = {false};
+        myQueues.computeIfPresent(queueName, (name, actual) -> {
+            if (observed.isCurrent(actual)) {
+                removed[0] = true;
+                return null;
+            }
+            return actual;
+        });
+        return removed[0];
     }
 
     /**

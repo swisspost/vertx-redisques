@@ -100,7 +100,11 @@ public class QueueOwnershipRaceReproducerTest {
     private final List<String> popped = new ArrayList<>();
     private final List<Long> acknowledgements = new ArrayList<>();
     private final List<Promise<Response>> releaseReplies = new ArrayList<>();
+    private final List<Promise<Response>> refreshReplies = new ArrayList<>();
+    private final List<Promise<Response>> renewReplies = new ArrayList<>();
     private boolean holdReleaseReplies;
+    private boolean holdRefreshReplies;
+    private boolean holdRenewReplies;
     private RedisService redisService;
     private KeyspaceHelper newcomerKeys;
     private QueueRegistryService registry;
@@ -164,9 +168,25 @@ public class QueueOwnershipRaceReproducerTest {
                 }
                 return Future.succeededFuture(response(matches ? "1" : "0"));
             }
+            if (script.contains("'PEXPIRE'") && !script.contains("return owner")) {
+                // Lease renewal: [script, "1", key, expectedOwner, lease]; the answer is decided when Redis executes it.
+                String renewed = args.get(3).equals(current) ? "1" : "0";
+                if (holdRenewReplies) {
+                    Promise<Response> held = Promise.promise();
+                    renewReplies.add(held);
+                    return held.future();
+                }
+                return Future.succeededFuture(response(renewed));
+            }
             assertTrue(script.contains("'GET'"));
             assertTrue(script.contains("'PEXPIRE'"));
             assertTrue(script.contains("return owner"));
+            if (holdRefreshReplies) {
+                // Redis has executed the check, the answer is still on the way.
+                Promise<Response> held = Promise.promise();
+                refreshReplies.add(held);
+                return held.future();
+            }
             // Model ownership refresh without advancing time: no lease expires in this reproduction.
             return Future.succeededFuture(response(current));
         });
@@ -387,6 +407,73 @@ public class QueueOwnershipRaceReproducerTest {
         when(mget.get(0)).thenReturn(ownerPeer);
         ownerReads.get(0).complete(mget);
 
+        assertSame("the stale answer must not drop the state of the reacquired queue",
+                inFlight, runner.getMyQueues().get(QUEUE));
+        verify(stats, never()).dequeueStatisticRemoveFromLocal(QUEUE);
+
+        // 4. The next notification must not dispatch the head item a second time.
+        runner.consume(QUEUE);
+        assertTrue("the item is still being processed, it must not be read again", peeks.isEmpty());
+    }
+
+    /**
+     * consume() asks Redis who owns the queue. If the answer is "someone else" but this node acquires the queue again
+     * through registerQueue() before the answer arrives, the preserved state of the operation in flight must not be
+     * dropped: the next notification would adopt a READY state and dispatch the head item a second time.
+     */
+    @Test(timeout = 10000)
+    public void testDelayedNegativeOwnerAnswerOfConsumeDoesNotDropStateOfReacquiredQueue() {
+        QueueConsumerRunner runner = registry.getQueueConsumerRunner();
+        QueueProcessingState inFlight = new QueueProcessingState(QueueState.CONSUMING, 0);
+        runner.getMyQueues().put(QUEUE, inFlight);
+
+        // 1. Another node owns the queue when Redis executes the check, the answer is delayed.
+        holdRefreshReplies = true;
+        runner.consume(QUEUE);
+        assertEquals(1, refreshReplies.size());
+        holdRefreshReplies = false;
+
+        // 2. The lease of the other node is gone and an enqueue makes this node the owner again.
+        owner.set(null);
+        registry.registerQueue(QUEUE);
+        assertEquals(NEWCOMER, owner.get());
+        assertSame("the operation in flight keeps its state", inFlight, runner.getMyQueues().get(QUEUE));
+
+        // 3. The stale answer arrives.
+        refreshReplies.get(0).complete(response(PEER));
+        assertSame("the stale answer must not drop the state of the reacquired queue",
+                inFlight, runner.getMyQueues().get(QUEUE));
+
+        // 4. The next notification must not dispatch the head item a second time.
+        runner.consume(QUEUE);
+        assertTrue("the item is still being processed, it must not be read again", peeks.isEmpty());
+    }
+
+    /**
+     * Same ordering for the batch renewal of the periodic refresh: a renewal which Redis answered with "not the owner"
+     * must not drop the state of a queue which was acquired again before the answer arrived.
+     */
+    @Test(timeout = 10000)
+    public void testDelayedFailedRenewalDoesNotDropStateOfReacquiredQueue() {
+        QueueConsumerRunner runner = registry.getQueueConsumerRunner();
+        QueueProcessingState inFlight = new QueueProcessingState(QueueState.CONSUMING, 0);
+        runner.getMyQueues().put(QUEUE, inFlight);
+
+        // 1. Another node owns the queue when Redis executes the renewal, the answer is delayed.
+        holdRenewReplies = true;
+        Future<List<Boolean>> renewal = registry.batchRefreshRegistration(List.of(QUEUE));
+        assertEquals(1, renewReplies.size());
+        holdRenewReplies = false;
+
+        // 2. The lease of the other node is gone and an enqueue makes this node the owner again.
+        owner.set(null);
+        registry.registerQueue(QUEUE);
+        assertEquals(NEWCOMER, owner.get());
+        assertSame("the operation in flight keeps its state", inFlight, runner.getMyQueues().get(QUEUE));
+
+        // 3. The stale "not the owner" answer arrives.
+        renewReplies.get(0).complete(response("0"));
+        assertTrue(renewal.succeeded());
         assertSame("the stale answer must not drop the state of the reacquired queue",
                 inFlight, runner.getMyQueues().get(QUEUE));
         verify(stats, never()).dequeueStatisticRemoveFromLocal(QUEUE);
