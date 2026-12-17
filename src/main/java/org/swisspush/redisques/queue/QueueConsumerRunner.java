@@ -1069,6 +1069,7 @@ public class QueueConsumerRunner {
             if (null == queueProcessingState) {
                 return new QueueProcessingState(QueueState.READY, 0);
             }
+            queueProcessingState.acquiredAgain();
             if (queueProcessingState.getState() == QueueState.CONSUMING) {
                 return queueProcessingState;
             }

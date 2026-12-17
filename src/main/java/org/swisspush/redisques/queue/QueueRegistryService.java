@@ -762,7 +762,7 @@ public class QueueRegistryService {
                     Map<String, QueueProcessingState> mapPerSet = iter.next();
                     List<String> queueNames = new ArrayList<>(RedisService.MAX_COMMANDS_IN_BATCH);
                     // the states this ownership check is about, a replaced state belongs to a newer operation
-                    Map<String, QueueProcessingState> checkedStates = new HashMap<>();
+                    Map<String, CheckedQueueState> checkedStates = new HashMap<>();
                     for (Map.Entry<String, QueueProcessingState> entry : mapPerSet.entrySet()) {
                         QueueProcessingState state = entry.getValue();
                         if (state.getState() != QueueState.CONSUMING) {
@@ -770,7 +770,7 @@ public class QueueRegistryService {
                             continue;
                         }
                         queueNames.add(entry.getKey());
-                        checkedStates.put(entry.getKey(), queueConsumerRunner.getMyQueues().get(entry.getKey()));
+                        checkedStates.put(entry.getKey(), new CheckedQueueState(queueConsumerRunner.getMyQueues().get(entry.getKey())));
                     }
                     if (queueNames.isEmpty()) {
                         log.trace("nothing to be done for this entry");
@@ -844,14 +844,42 @@ public class QueueRegistryService {
     }
 
     /**
-     * Drops the local state of queues which another consumer owns. Only the state which was checked is dropped:
-     * a different one belongs to a queue that was acquired again meanwhile and may have a dispatch in flight,
-     * dropping it would stop the renewal of the ownership while the item is still being processed.
+     * The state of a queue as it was when its owner was requested. The state object alone is not enough to tell
+     * whether the answer is still current: acquiring the queue again keeps the object of an operation in flight.
      */
-    Future<Void> removeQueuesOwnedByOthers(List<String> queueNames, Map<String, QueueProcessingState> checkedStates) {
+    static final class CheckedQueueState {
+        private final QueueProcessingState state;
+        private final long acquisitionGeneration;
+
+        CheckedQueueState(QueueProcessingState state) {
+            this.state = state;
+            this.acquisitionGeneration = state == null ? 0 : state.getAcquisitionGeneration();
+        }
+
+        boolean isCurrent(QueueProcessingState actual) {
+            return state != null && actual == state && actual.getAcquisitionGeneration() == acquisitionGeneration;
+        }
+    }
+
+    /**
+     * Drops the local state of queues which another consumer owns. Only the state which was checked is dropped:
+     * a different one, or the same one after the queue was acquired again, belongs to a queue that this node owns
+     * again and may have a dispatch in flight. Dropping it would stop the renewal of the ownership while the item
+     * is still being processed, and the next notification would dispatch the same item again.
+     */
+    Future<Void> removeQueuesOwnedByOthers(List<String> queueNames, Map<String, CheckedQueueState> checkedStates) {
         List<Future<?>> futures = new ArrayList<>(queueNames.size());
         for (String queue : queueNames) {
-            if (!queueConsumerRunner.getMyQueues().remove(queue, checkedStates.get(queue))) {
+            CheckedQueueState checked = checkedStates.get(queue);
+            boolean[] removed = {false};
+            queueConsumerRunner.getMyQueues().computeIfPresent(queue, (name, actual) -> {
+                if (checked != null && checked.isCurrent(actual)) {
+                    removed[0] = true;
+                    return null;
+                }
+                return actual;
+            });
+            if (!removed[0]) {
                 log.debug("RedisQues Keeping queue {}, its local state changed while checking the owner", queue);
                 continue;
             }

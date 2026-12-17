@@ -352,6 +352,50 @@ public class QueueOwnershipRaceReproducerTest {
         verify(collector).resetQueueFailureStatistics(QUEUE);
     }
 
+    /**
+     * Same ordering, but the queue is acquired again through registerQueue(): it deliberately keeps the state object of
+     * the operation which is still in flight, so the stale answer of the ownership check refers to the very same
+     * object. Dropping it would leave an owned queue without state, and the next notification would dispatch the head
+     * item again while the first request is still pending.
+     */
+    @Test(timeout = 10000)
+    public void testPeriodicOwnershipCheckDoesNotDropStateOfQueueReacquiredByRegisterQueue() throws Exception {
+        when(collector.resetQueueFailureStatistics(QUEUE)).thenReturn(Future.succeededFuture());
+        List<Promise<Response>> ownerReads = new ArrayList<>();
+        when(connection.send(any(Request.class))).thenAnswer(call -> {
+            Promise<Response> read = Promise.promise();
+            ownerReads.add(read);
+            return read.future();
+        });
+        QueueConsumerRunner runner = registry.getQueueConsumerRunner();
+        QueueProcessingState inFlight = new QueueProcessingState(QueueState.CONSUMING, 0);
+        runner.getMyQueues().put(QUEUE, inFlight);
+
+        // 1. The periodic check reads the owner: another node still owns the queue at that moment.
+        triggerPeriodicOwnershipCheck();
+        assertEquals(1, ownerReads.size());
+
+        // 2. The lease of the other node is gone and an enqueue makes this node the owner again.
+        owner.set(null);
+        registry.registerQueue(QUEUE);
+        assertEquals(NEWCOMER, owner.get());
+        assertSame("the operation in flight keeps its state", inFlight, runner.getMyQueues().get(QUEUE));
+
+        // 3. The stale answer arrives.
+        Response ownerPeer = textResponse(PEER);
+        Response mget = mock(Response.class);
+        when(mget.get(0)).thenReturn(ownerPeer);
+        ownerReads.get(0).complete(mget);
+
+        assertSame("the stale answer must not drop the state of the reacquired queue",
+                inFlight, runner.getMyQueues().get(QUEUE));
+        verify(stats, never()).dequeueStatisticRemoveFromLocal(QUEUE);
+
+        // 4. The next notification must not dispatch the head item a second time.
+        runner.consume(QUEUE);
+        assertTrue("the item is still being processed, it must not be read again", peeks.isEmpty());
+    }
+
     private void triggerPeriodicOwnershipCheck() throws Exception {
         Field timerField = QueueRegistryService.class.getDeclaredField("activeRegistrationRefreshTimer");
         timerField.setAccessible(true);
