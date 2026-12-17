@@ -21,6 +21,9 @@ import org.swisspush.redisques.util.RedisquesConfiguration;
 import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import javax.annotation.Nullable;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -47,6 +50,18 @@ public class RedisService {
     private final RedisquesConfigurationProvider configurationProvider;
     public static volatile AtomicBoolean isClusterMode = new AtomicBoolean(false);
     public static final int MAX_COMMANDS_IN_BATCH = 100;
+    // KEYS[1] queue list, ARGV[1] item count, ARGV[2..] sha1 digests of the dispatched items.
+    // Single key only, so it stays valid in Redis Cluster.
+    private static final String REMOVE_HEAD_IF_UNCHANGED_SCRIPT =
+            "local count = tonumber(ARGV[1]); " +
+            "if count <= 0 then return 0; end; " +
+            "local items = redis.call('LRANGE', KEYS[1], 0, count - 1); " +
+            "if #items < count then return 0; end; " +
+            "for i = 1, count do " +
+            "if redis.sha1hex(items[i]) ~= ARGV[i + 1] then return 0; end; " +
+            "end; " +
+            "redis.call('LTRIM', KEYS[1], count, -1); " +
+            "return count";
 
     private static class RedisNode {
         String host;
@@ -143,6 +158,62 @@ public class RedisService {
             }
             return redisAPI.lpop(args);
         });
+    }
+
+    /**
+     * Removes the first items of a list only while they still are the items that were dispatched.
+     * Compare and removal are one atomic script on a single key, so a stale or repeated acknowledgement
+     * (e.g. after an ownership change) does not remove a different item. Items are compared by content only,
+     * so a repeated acknowledgement can still remove a directly following item with a byte-identical payload.
+     *
+     * @param queueKey    list key of the queue
+     * @param itemDigests {@link #itemDigest(Response) digests} of the dispatched items, in queue order
+     * @param maySubmit   returns whether the script may be submitted
+     * @return the number of removed items, 0 if the head of the list differs from the expected items
+     */
+    public Future<Long> removeHeadIfUnchanged(String queueKey, List<String> itemDigests, BooleanSupplier maySubmit) {
+        if (itemDigests.isEmpty()) {
+            return Future.succeededFuture(0L);
+        }
+        List<String> args = new ArrayList<>(itemDigests.size() + 4);
+        args.add(REMOVE_HEAD_IF_UNCHANGED_SCRIPT);
+        args.add("1");
+        args.add(queueKey);
+        args.add(String.valueOf(itemDigests.size()));
+        args.addAll(itemDigests);
+        return redis().compose(redisAPI -> {
+            if (!maySubmit.getAsBoolean()) {
+                return Future.failedFuture("Head removal submission denied by guard");
+            }
+            return redisAPI.eval(args);
+        }).map(response -> {
+            if (response == null) {
+                throw new IllegalStateException("Invalid Redis head removal response: null");
+            }
+            return response.toLong();
+        });
+    }
+
+    /**
+     * Digest of a queue item as computed by {@code redis.sha1hex} in the head removal script.
+     * Taken from the raw reply bytes, so items which are not valid UTF-8 still match.
+     */
+    static String itemDigest(Response item) {
+        byte[] raw = item.toBytes();
+        return sha1Hex(raw != null ? raw : item.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    static String sha1Hex(byte[] bytes) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-1").digest(bytes);
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                hex.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-1 is not available", e);
+        }
     }
 
     /**

@@ -7,6 +7,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [4.1.61-SNAPSHOT] - 2026-12-14
 ### Bugfixes
+- A queue item could be dispatched twice, and its unprocessed successor deleted, when queue ownership moved between
+  instances during scale-out (#442). The head item is now removed after a successful delivery only if the queue head is
+  still the delivered item (atomic compare-and-trim on the queue key), instead of a blind `LPOP`. A node no longer evicts
+  a queue owner on a cold local cache while the owner's heartbeat is still fresh, `registerQueue` no longer resets a
+  queue that is currently being consumed to `READY`, and the periodic ownership check only drops the queue state it
+  actually checked. During a rolling upgrade the protection is complete only once all instances run this version.
+  Items are compared by content, so two directly consecutive items with byte-identical payloads are not distinguished.
+- A queue could stall without being consumed (#442). An instance that owns a queue but has no local state for it (e.g.
+  when an idle-queue release races with a new enqueue) now adopts the queue and consumes it, instead of waiting for the
+  ownership lease to expire. A failed acknowledgement on a queue whose dispatch is blocked now resets the queue state to
+  `READY` instead of leaving it in `CONSUMING`.
 - The HTTP monitor no longer reports `size: 0` (or hides the queue without `emptyQueues=true`) for a locked, non-empty
   queue after the consumer detects the lock (#440). When the consumer detects a lock, it now refreshes the queue's item
   count from Redis (`LLEN`) instead of resetting it to 0. If that lookup fails, the last recorded count is kept. A late

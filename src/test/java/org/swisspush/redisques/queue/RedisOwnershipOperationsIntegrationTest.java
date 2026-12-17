@@ -11,6 +11,11 @@ import org.swisspush.redisques.util.RedisquesConfiguration;
 import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 import redis.clients.jedis.Jedis;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -24,6 +29,7 @@ public class RedisOwnershipOperationsIntegrationTest {
     private final String renewKey = prefix + "renew";
     private final String refreshKey = prefix + "refresh";
     private final String boundedRenewKey = prefix + "bounded-renew";
+    private final String queueKey = prefix + "queue";
 
     private Vertx vertx;
     private Jedis jedis;
@@ -49,7 +55,7 @@ public class RedisOwnershipOperationsIntegrationTest {
     public void tearDown() throws Exception {
         try {
             if (jedis != null) {
-                jedis.del(releaseKey, renewKey, refreshKey, boundedRenewKey);
+                jedis.del(releaseKey, renewKey, refreshKey, boundedRenewKey, queueKey);
                 jedis.close();
             }
         } finally {
@@ -112,5 +118,62 @@ public class RedisOwnershipOperationsIntegrationTest {
 
     private static <T> T get(Future<T> future) throws Exception {
         return future.toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+    }
+
+    private static String digest(String item) {
+        return RedisService.sha1Hex(item.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private long removeHead(String... expectedItems) throws Exception {
+        List<String> digests = new ArrayList<>();
+        for (String item : expectedItems) {
+            digests.add(digest(item));
+        }
+        return get(redisService.removeHeadIfUnchanged(queueKey, digests, () -> true));
+    }
+
+    @Test(timeout = 10000)
+    public void repeatedAcknowledgementOfTheSameHeadDoesNotRemoveTheUndeliveredSuccessor() throws Exception {
+        jedis.rpush(queueKey, "HEAD", "NEXT");
+
+        assertEquals(1L, removeHead("HEAD"));
+        assertEquals(Collections.singletonList("NEXT"), jedis.lrange(queueKey, 0, -1));
+
+        assertEquals("a second acknowledgement of HEAD must remove nothing", 0L, removeHead("HEAD"));
+        assertEquals(Collections.singletonList("NEXT"), jedis.lrange(queueKey, 0, -1));
+    }
+
+    @Test(timeout = 10000)
+    public void removingTheLastItemDeletesTheListAndAnAbsentListRemovesNothing() throws Exception {
+        jedis.rpush(queueKey, "ONLY");
+
+        assertEquals(1L, removeHead("ONLY"));
+        assertFalse(jedis.exists(queueKey));
+
+        assertEquals(0L, removeHead("ONLY"));
+    }
+
+    @Test(timeout = 10000)
+    public void batchIsRemovedOnlyWhenAllItemsStillMatchInOrder() throws Exception {
+        jedis.rpush(queueKey, "a", "b", "c");
+
+        assertEquals("different order", 0L, removeHead("b", "a"));
+        assertEquals("partly different items", 0L, removeHead("a", "x"));
+        assertEquals("more items than the queue holds", 0L, removeHead("a", "b", "c", "d"));
+        assertEquals(Arrays.asList("a", "b", "c"), jedis.lrange(queueKey, 0, -1));
+
+        assertEquals(2L, removeHead("a", "b"));
+        assertEquals(Collections.singletonList("c"), jedis.lrange(queueKey, 0, -1));
+    }
+
+    @Test(timeout = 10000)
+    public void itemsWhichAreNotValidUtf8AreMatchedByTheirRawBytes() throws Exception {
+        byte[] notUtf8 = new byte[]{(byte) 0xC3, (byte) 0x28, 'x', (byte) 0xFF};
+        jedis.rpush(queueKey.getBytes(StandardCharsets.UTF_8), notUtf8, "NEXT".getBytes(StandardCharsets.UTF_8));
+
+        List<String> digests = Collections.singletonList(RedisService.sha1Hex(notUtf8));
+
+        assertEquals(1L, (long) get(redisService.removeHeadIfUnchanged(queueKey, digests, () -> true)));
+        assertEquals(Collections.singletonList("NEXT"), jedis.lrange(queueKey, 0, -1));
     }
 }

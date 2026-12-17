@@ -127,13 +127,13 @@ public class QueueOwnerShutdownTest {
         when(redisService.zadd(anyString(), anyString(), anyString())).thenReturn(Future.succeededFuture(oneResponse));
         when(redisService.lindex(eq(QUEUE_KEY), eq("0"))).thenReturn(Future.succeededFuture(payloadResponse));
         heldDequeue = Promise.promise();
-        when(redisService.lpop(anyList(), any())).thenAnswer(invocation -> {
-            if (!((java.util.function.BooleanSupplier) invocation.getArgument(1)).getAsBoolean()) {
+        when(redisService.removeHeadIfUnchanged(eq(QUEUE_KEY), anyList(), any())).thenAnswer(invocation -> {
+            if (!((java.util.function.BooleanSupplier) invocation.getArgument(2)).getAsBoolean()) {
                 deniedDequeueSubmissions.incrementAndGet();
-                return Future.failedFuture("LPOP submission denied by test fixture");
+                return Future.failedFuture("Head removal submission denied by test fixture");
             }
             dequeueStarted.countDown();
-            return heldDequeue.future();
+            return heldDequeue.future().map(held -> 1L);
         });
         when(redisService.llen(QUEUE_KEY)).thenAnswer(invocation ->
                 Future.succeededFuture(response(String.valueOf(queueLengthAfterDequeue))));
@@ -180,7 +180,7 @@ public class QueueOwnerShutdownTest {
 
         assertShutdownStillOwnsInFlightQueue(stop);
         verifyNoOwnershipRelease();
-        verify(redisService, never()).lpop(anyList(), any());
+        verify(redisService, never()).removeHeadIfUnchanged(anyString(), anyList(), any());
         verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
 
         onContext(this::replyToProcessorIfNeeded);
@@ -209,7 +209,7 @@ public class QueueOwnerShutdownTest {
         awaitFuture(stop, "shutdown after failed processor reply");
 
         assertTrue("shutdown should release ownership after the failed attempt settles", stop.succeeded());
-        verify(redisService, never()).lpop(anyList(), any());
+        verify(redisService, never()).removeHeadIfUnchanged(anyString(), anyList(), any());
         verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
         assertEquals("failed work must not be retried after shutdown starts", 1, processorDispatchCount.get());
         verifyOwnershipReleaseOnce();
@@ -303,7 +303,7 @@ public class QueueOwnerShutdownTest {
 
         assertFalse("late acquisition must not settle the original uncertain LPOP", heldDequeue.future().isComplete());
         assertTrue("the uncertain queue remains tracked", registry.getQueueConsumerRunner().getUnresolvedQueueNames().contains(QUEUE));
-        verify(redisService, times(1)).lpop(anyList(), any());
+        verify(redisService, times(1)).removeHeadIfUnchanged(anyString(), anyList(), any());
         verifyNoOwnershipRelease();
     }
 
@@ -598,7 +598,7 @@ public class QueueOwnerShutdownTest {
         awaitFuture(stop, "shutdown after malformed processor reply");
 
         assertTrue("malformed reply is a settled failed attempt, not a drain hang", stop.succeeded());
-        verify(redisService, never()).lpop(anyList(), any());
+        verify(redisService, never()).removeHeadIfUnchanged(anyString(), anyList(), any());
         verify(redisService, times(1)).lindex(QUEUE_KEY, "0");
         assertEquals("malformed reply must not be retried after shutdown starts", 1, processorDispatchCount.get());
         verifyOwnershipReleaseOnce();
