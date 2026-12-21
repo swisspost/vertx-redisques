@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -203,34 +204,46 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
         Async async = context.async();
         final AtomicInteger index = new AtomicInteger(0);
         flushAll();
+        // Keep the normal consumer from dispatching the three items left after the capped batch.
+        // processMultipleItems is called directly below and deliberately bypasses this queue lock.
+        lockQueue("batch-queue-4.test");
+        assertLockExists(context, "batch-queue-4.test");
         vertx.eventBus().consumer(RedisquesConfiguration.PROP_PROCESSOR_ADDRESS, (Handler<Message<JsonObject>>) event -> {
-            log.info("Received '{}'", event.body());
-            if (!Boolean.parseBoolean(event.body().getString("batchQueue"))) {
-                // regular dispatch from the background consumer is not part of this test
-                return;
-            }
-            if (index.get() == 0) {
-                context.assertEquals("batch-queue-1.test", event.body().getString("queue"));
-                context.assertTrue(event.body().getBoolean(BATCH_QUEUE));
-                JsonArray batchItemsJsonObject = new JsonArray(event.body().getString("payload"));
-                context.assertEquals(3, batchItemsJsonObject.size());
-                // the order is important
-                context.assertEquals("message_1-1", batchItemsJsonObject.getString(0));
-                context.assertEquals("message_1-2", batchItemsJsonObject.getString(1));
-                context.assertEquals("message_1-3", batchItemsJsonObject.getString(2));
-            } else if (index.get() == 1) {
-                context.assertEquals("batch-queue-4.test", event.body().getString("queue"));
-                context.assertTrue(event.body().getBoolean(BATCH_QUEUE));
-                JsonArray batchItemsJsonObject = new JsonArray(event.body().getString("payload"));
-                context.assertEquals(5, batchItemsJsonObject.size());
-                // the order is important
-                context.assertEquals("message_4-1", batchItemsJsonObject.getString(0));
-                context.assertEquals("message_4-2", batchItemsJsonObject.getString(1));
-                context.assertEquals("message_4-3", batchItemsJsonObject.getString(2));
-                context.assertEquals("message_4-4", batchItemsJsonObject.getString(3));
-                context.assertEquals("message_4-5", batchItemsJsonObject.getString(4));
+            JsonObject body = event.body();
+            int dispatchIndex = index.get();
+            log.info("Received '{}'", body);
+            if (body == null) {
+                context.fail("processor received an empty message at dispatch " + dispatchIndex);
+            } else if (dispatchIndex == 0) {
+                context.assertEquals("batch-queue-1.test", body.getString("queue"), "unexpected queue at dispatch 0");
+                context.assertEquals(Boolean.TRUE, body.getBoolean(BATCH_QUEUE), "expected a batch dispatch at index 0");
+                String payload = body.getString("payload");
+                context.assertNotNull(payload, "missing batch payload at dispatch 0");
+                if (payload != null) {
+                    JsonArray batchItemsJsonObject = new JsonArray(payload);
+                    context.assertEquals(3, batchItemsJsonObject.size());
+                    // the order is important
+                    context.assertEquals("message_1-1", batchItemsJsonObject.getString(0));
+                    context.assertEquals("message_1-2", batchItemsJsonObject.getString(1));
+                    context.assertEquals("message_1-3", batchItemsJsonObject.getString(2));
+                }
+            } else if (dispatchIndex == 1) {
+                context.assertEquals("batch-queue-4.test", body.getString("queue"), "unexpected queue at dispatch 1");
+                context.assertEquals(Boolean.TRUE, body.getBoolean(BATCH_QUEUE), "expected a batch dispatch at index 1");
+                String payload = body.getString("payload");
+                context.assertNotNull(payload, "missing batch payload at dispatch 1");
+                if (payload != null) {
+                    JsonArray batchItemsJsonObject = new JsonArray(payload);
+                    context.assertEquals(5, batchItemsJsonObject.size());
+                    // the order is important
+                    context.assertEquals("message_4-1", batchItemsJsonObject.getString(0));
+                    context.assertEquals("message_4-2", batchItemsJsonObject.getString(1));
+                    context.assertEquals("message_4-3", batchItemsJsonObject.getString(2));
+                    context.assertEquals("message_4-4", batchItemsJsonObject.getString(3));
+                    context.assertEquals("message_4-5", batchItemsJsonObject.getString(4));
+                }
             } else {
-                context.fail("unexpected index " + index);
+                context.fail("unexpected processor dispatch at index " + dispatchIndex + ": " + body);
             }
             event.reply(new JsonObject().put(STATUS, OK));
         });
@@ -249,28 +262,23 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
                 new String[]{"batch-queue-4.test", "message_4-8"}
         );
 
-        addQueueItemsSequentially(items).onComplete(e11 -> {
+        addQueueItemsSequentially(items).onComplete(context.asyncAssertSuccess(e11 -> {
             assertQueuesCount(context, 2);
             assertQueueItemsCount(context, "batch-queue-1.test", 3);
             assertQueueItemsCount(context, "batch-queue-4.test", 8);
-            String queueName = "batch-queue-1.test";
-            redisQues.getQueueConsumerRunner().processMultipleItems(queueName, 5, 0, 0).onComplete(new Handler<AsyncResult<Void>>() {
-                @Override
-                public void handle(AsyncResult<Void> event) {
-                    index.incrementAndGet();
-                    String queueName = "batch-queue-4.test";
-                    redisQues.getQueueConsumerRunner().processMultipleItems(queueName, 5, 0, 0).onComplete(new Handler<AsyncResult<Void>>() {
-                        @Override
-                        public void handle(AsyncResult<Void> event) {
-                            assertQueuesCount(context, 1);
-                            assertQueueItemsCount(context, "batch-queue-1.test", 0);
-                            assertQueueItemsCount(context, "batch-queue-4.test", 3);
-                            async.complete();
-                        }
-                    });
-                }
-            });
-        });
+            redisQues.getQueueConsumerRunner().processMultipleItems("batch-queue-1.test", 5, 0, 0)
+                    .onComplete(context.asyncAssertSuccess(event -> {
+                        index.incrementAndGet();
+                        redisQues.getQueueConsumerRunner().processMultipleItems("batch-queue-4.test", 5, 0, 0)
+                                .onComplete(context.asyncAssertSuccess(event2 -> {
+                                    assertQueuesCount(context, 1);
+                                    assertQueueItemsCount(context, "batch-queue-1.test", 0);
+                                    // Preserve the cap assertion: five items are dispatched and three remain.
+                                    assertQueueItemsCount(context, "batch-queue-4.test", 3);
+                                    async.complete();
+                                }));
+                    }));
+        }));
     }
 
     @Test
@@ -352,8 +360,13 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
         final String postItem = new JsonObject().put("method", "POST").put("uri", "/foo").encode();
         final String getItem = new JsonObject().put("method", "GET").put("uri", "/foo").encode();
         flushAll();
+        // This test manually invokes processMultipleItems; hold off the automatic consumer path.
+        lockQueue(queueName);
+        assertLockExists(context, queueName);
         vertx.eventBus().consumer(RedisquesConfiguration.PROP_PROCESSOR_ADDRESS, (Handler<Message<JsonObject>>) event -> {
             if (!Boolean.parseBoolean(event.body().getString("batchQueue"))) {
+                context.fail("unexpected non-batch processor request for " + queueName);
+                event.fail(1, "unexpected non-batch processor request");
                 return;
             }
 
@@ -417,8 +430,13 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
         final String fooItem = new JsonObject().put("method", "POST").put("uri", "/foo").encode();
         final String barItem = new JsonObject().put("method", "POST").put("uri", "/bar").encode();
         flushAll();
+        // This test manually invokes processMultipleItems; hold off the automatic consumer path.
+        lockQueue(queueName);
+        assertLockExists(context, queueName);
         vertx.eventBus().consumer(RedisquesConfiguration.PROP_PROCESSOR_ADDRESS, (Handler<Message<JsonObject>>) event -> {
             if (!Boolean.parseBoolean(event.body().getString("batchQueue"))) {
+                context.fail("unexpected non-batch processor request for " + queueName);
+                event.fail(1, "unexpected non-batch processor request");
                 return;
             }
 
@@ -486,8 +504,13 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
         final String postItem = new JsonObject().put("method", "POST").put("uri", "/foo").encode();
         final String postItemWithNoUri = new JsonObject().put("method", "POST").encode();
         flushAll();
+        // This test manually invokes processMultipleItems; hold off the automatic consumer path.
+        lockQueue(queueName);
+        assertLockExists(context, queueName);
         vertx.eventBus().consumer(RedisquesConfiguration.PROP_PROCESSOR_ADDRESS, (Handler<Message<JsonObject>>) event -> {
             if (!Boolean.parseBoolean(event.body().getString("batchQueue"))) {
+                context.fail("unexpected non-batch processor request for " + queueName);
+                event.fail(1, "unexpected non-batch processor request");
                 return;
             }
 
@@ -1122,8 +1145,9 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
         when(mockedKeyspaceHelper.getQueueRebalanceControlAddress()).thenReturn("rebalance-control");
         when(mockedKeyspaceHelper.getConsumersPrefix()).thenReturn("consumer:");
         when(mockedKeyspaceHelper.getVerticleNotifyConsumerKey()).thenReturn("notify-consumer");
-        List<Response> registrationResponses = List.of(integerResponse(1), stringResponse("consumer-B"));
-        when(redisService.batch(anyList())).thenReturn(Future.succeededFuture(registrationResponses));
+        Response ownerRespB = stringResponse("consumer-B");
+        when(redisService.refreshOwnershipAndGet(anyString(), anyString(), anyLong(), any()))
+                .thenReturn(Future.succeededFuture(ownerRespB));
 
         QueueConsumerRunner runner = new QueueConsumerRunner(vertx, redisService, metrics, queueStatsService, mockedKeyspaceHelper,
                 mockedConfigurationProvider, RedisQuesExceptionFactory.newWastefulExceptionFactory(), queueStatisticsCollector,
@@ -1251,8 +1275,9 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
         Promise<Response> compareAndSet = Promise.promise();
         when(redisService.send(any())).thenReturn(compareAndSet.future());
         // Redis already names this instance the owner while the answer of the compare-and-set is still on its way.
-        List<Response> registrationResponses = List.of(integerResponse(1), stringResponse("consumer-A"));
-        when(redisService.batch(anyList())).thenReturn(Future.succeededFuture(registrationResponses));
+        Response ownerRespA = stringResponse("consumer-A");
+        when(redisService.refreshOwnershipAndGet(anyString(), anyString(), anyLong(), any()))
+                .thenReturn(Future.succeededFuture(ownerRespA));
         QueueConsumerRunner runner = newMockedRunner(redisService, mock(QueueStatsService.class), mock(QueueMetrics.class));
 
         Async async = context.async();
@@ -1284,8 +1309,9 @@ public class QueueConsumerRunnerTest extends AbstractTestCase {
         RedisService redisService = mock(RedisService.class);
         Promise<Response> compareAndSet = Promise.promise();
         when(redisService.send(any())).thenReturn(compareAndSet.future());
-        List<Response> registrationResponses = List.of(integerResponse(1), stringResponse("consumer-A"));
-        when(redisService.batch(anyList())).thenReturn(Future.succeededFuture(registrationResponses));
+        Response ownerRespA = stringResponse("consumer-A");
+        when(redisService.refreshOwnershipAndGet(anyString(), anyString(), anyLong(), any()))
+                .thenReturn(Future.succeededFuture(ownerRespA));
         QueueConsumerRunner runner = newMockedRunner(redisService, mock(QueueStatsService.class), mock(QueueMetrics.class));
         List<String> notifications = new CopyOnWriteArrayList<>();
         MessageConsumer<String> notifyConsumer = vertx.eventBus().consumer("notify-consumer", message -> {

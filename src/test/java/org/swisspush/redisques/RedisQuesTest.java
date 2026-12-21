@@ -1291,6 +1291,8 @@ public class RedisQuesTest extends AbstractTestCase {
     public void enqueueWithQueuePatrolLimit(TestContext context) {
         Async async = context.async();
         flushAll();
+        // don't wait for the default 30 s queue size cache refresh
+        redisQues.getQueueStatisticsCollector().setQueueSizeCacheRefreshIntervalMs(1_000);
         eventBusSend(buildEnqueueOperation("patrol-limited-queue-1.test", "message_1-1"), e1 -> {
             eventBusSend(buildEnqueueOperation("patrol-limited-queue-1.test", "message_1-2"), e2 -> {
                 eventBusSend(buildEnqueueOperation("patrol-limited-queue-1.test", "message_1-3"), e3 -> {
@@ -1298,12 +1300,8 @@ public class RedisQuesTest extends AbstractTestCase {
                         eventBusSend(buildEnqueueOperation("patrol-limited-queue-1.test", "message_1-5"), e5 -> {
                             QueueProcessingState state = new QueueProcessingState(QueueState.READY, 0);
 
-                            // wait consumer sync data
-                            try {
-                                Thread.sleep(200);
-                            } catch (InterruptedException e) {
-                                throw new RuntimeException(e);
-                            }
+                            // patrol limit uses a periodically refreshed local queue size cache, wait until it caught up
+                            awaitApproximateQueueSize(context, "patrol-limited-queue-1.test", 5, () -> {
 
                             redisQues.getQueueConsumerRunner().getMyQueues().put("patrol-limited-queue-1.test", state);
                             eventBusSend(buildEnqueueOperation("patrol-limited-queue-4.test", "message_4-3"), e6 -> {
@@ -1341,10 +1339,24 @@ public class RedisQuesTest extends AbstractTestCase {
                                     });
                                 });
                             });
+                            });
                         });
                     });
                 });
             });
+    }
+
+    private void awaitApproximateQueueSize(TestContext context, String queueName, long expectedSize, Runnable then) {
+        long deadline = System.currentTimeMillis() + 15_000;
+        vertx.setPeriodic(200, timerId -> redisQues.getQueueStatisticsCollector().getApproximateQueueSize(queueName).onSuccess(size -> {
+            if (size >= expectedSize) {
+                vertx.cancelTimer(timerId);
+                then.run();
+            } else if (System.currentTimeMillis() > deadline) {
+                vertx.cancelTimer(timerId);
+                context.fail("approximate queue size of " + queueName + " did not reach " + expectedSize + ", was " + size);
+            }
+        }));
     }
 
     private void assertEnqueueCounts(TestContext context, double successCount, double failCount){

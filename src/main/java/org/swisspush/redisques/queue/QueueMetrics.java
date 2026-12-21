@@ -1,9 +1,9 @@
 package org.swisspush.redisques.queue;
 
 import io.micrometer.core.instrument.Counter;
-import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.LongTaskTimer;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.micrometer.backends.BackendRegistries;
 import org.slf4j.Logger;
@@ -12,17 +12,14 @@ import org.swisspush.redisques.exception.RedisQuesExceptionFactory;
 import org.swisspush.redisques.lock.Lock;
 import org.swisspush.redisques.lock.impl.RedisBasedLock;
 import org.swisspush.redisques.metrics.LongTaskTimerSamplePair;
-import org.swisspush.redisques.metrics.MetricsCollector;
-import org.swisspush.redisques.metrics.MetricsCollectorScheduler;
 import org.swisspush.redisques.metrics.RebalanceMetrics;
+import org.swisspush.redisques.metrics.SharedMetricsOwner;
 import org.swisspush.redisques.util.MetricMeter;
 import org.swisspush.redisques.util.MetricTags;
 import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 
 public class QueueMetrics {
     private static final Logger log = LoggerFactory.getLogger(QueueMetrics.class);
@@ -32,12 +29,10 @@ public class QueueMetrics {
     private final KeyspaceHelper keyspaceHelper;
     private volatile MeterRegistry meterRegistry;
     private Counter dequeueCounter;
-    private Gauge consumerCounter;
-    private AtomicInteger consumerCounterValue = new AtomicInteger(0);
-    private final AtomicInteger pendingRebalanceClaims = new AtomicInteger(0);
     private volatile RebalanceMetrics rebalanceMetrics = new RebalanceMetrics(null, null);
-    MetricsCollector metricsCollector;
-    private Lock lock;
+    private final Lock lock;
+    private SharedMetricsOwner.Participant metricsParticipant;
+    private boolean metricsInitialized;
 
     void rebalanceClaimRecoveryResult(String result) {
         rebalanceMetrics.claimRecoveryResult(result);
@@ -57,7 +52,10 @@ public class QueueMetrics {
 
     /** Updates the gauge of claims this node holds that are neither activated nor rolled back yet. */
     void setPendingRebalanceClaims(int num) {
-        pendingRebalanceClaims.set(num);
+        if (metricsParticipant == null) {
+            return;
+        }
+        metricsParticipant.setPendingRebalanceClaims(num);
     }
 
     void dequeueCounterIncrement() {
@@ -68,19 +66,25 @@ public class QueueMetrics {
     }
 
     void setConsumerCounter(int num) {
-        if (consumerCounter == null) {
+        if (metricsParticipant == null) {
             return;
         }
-        consumerCounterValue.set(num);
+        metricsParticipant.setConsumerCount(num);
     }
 
     public QueueMetrics(Vertx vertx, KeyspaceHelper keyspaceHelper, RedisService redisService, MeterRegistry meterRegistry, RedisquesConfigurationProvider configurationProvider,
                         RedisQuesExceptionFactory exceptionFactory) {
+        this(vertx, keyspaceHelper, redisService, meterRegistry, configurationProvider,
+                new RedisBasedLock(redisService, exceptionFactory));
+    }
+
+    QueueMetrics(Vertx vertx, KeyspaceHelper keyspaceHelper, RedisService redisService, MeterRegistry meterRegistry,
+                 RedisquesConfigurationProvider configurationProvider, Lock lock) {
         this.meterRegistry = meterRegistry;
         this.vertx = vertx;
         this.configurationProvider = configurationProvider;
         this.keyspaceHelper = keyspaceHelper;
-        this.lock = new RedisBasedLock(redisService, exceptionFactory);
+        this.lock = lock;
     }
 
     private void createMetricForQueueIfNeeded(String queueName) {
@@ -154,6 +158,7 @@ public class QueueMetrics {
     }
 
     public void initMicrometerMetrics() {
+        if (metricsInitialized) return;
         var cfg = configurationProvider.configuration();
         if(cfg.getMicrometerMetricsEnabled()) {
             if (meterRegistry == null) {
@@ -161,22 +166,20 @@ public class QueueMetrics {
             }
 
             String metricsIdentifier = cfg.getMicrometerMetricsIdentifier();
+            if (metricsIdentifier == null || metricsIdentifier.isEmpty()) metricsIdentifier = "default";
+            int metricRefreshPeriod = cfg.getMetricRefreshPeriod();
             rebalanceMetrics = new RebalanceMetrics(meterRegistry, metricsIdentifier);
             dequeueCounter = Counter.builder(MetricMeter.DEQUEUE.getId())
                     .description(MetricMeter.DEQUEUE.getDescription()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).register(meterRegistry);
-
-            consumerCounter = Gauge.builder(MetricMeter.QUEUE_CONSUMER_COUNT.getId(), consumerCounterValue, AtomicInteger::get)
-                    .description(MetricMeter.QUEUE_CONSUMER_COUNT.getDescription()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).register(meterRegistry);
-
-            Gauge.builder(MetricMeter.REBALANCE_CLAIMS_PENDING.getId(), pendingRebalanceClaims, AtomicInteger::get)
-                    .description(MetricMeter.REBALANCE_CLAIMS_PENDING.getDescription()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).register(meterRegistry);
-
-            int metricRefreshPeriod = cfg.getMetricRefreshPeriod();
-            if (metricRefreshPeriod > 0) {
-                String identifier = cfg.getMicrometerMetricsIdentifier();
-                metricsCollector = new MetricsCollector(vertx, keyspaceHelper, identifier, meterRegistry, lock, metricRefreshPeriod);
-                new MetricsCollectorScheduler(vertx, metricsCollector, metricRefreshPeriod);
-            }
+            metricsParticipant = SharedMetricsOwner.join(vertx, keyspaceHelper, metricsIdentifier, meterRegistry, lock, metricRefreshPeriod);
         }
+        metricsInitialized = true;
+    }
+
+    public Future<Void> stop() {
+        if (metricsParticipant != null) {
+            return metricsParticipant.stop();
+        }
+        return Future.succeededFuture();
     }
 }

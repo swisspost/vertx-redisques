@@ -1,0 +1,180 @@
+package org.swisspush.redisques.queue;
+
+import io.vertx.core.Future;
+import io.vertx.core.Promise;
+import io.vertx.redis.client.Command;
+import io.vertx.redis.client.RedisAPI;
+import io.vertx.redis.client.RedisConnection;
+import io.vertx.redis.client.Request;
+import io.vertx.redis.client.Response;
+import org.junit.Before;
+import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+import org.swisspush.redisques.util.RedisProvider;
+import org.swisspush.redisques.util.RedisquesConfigurationProvider;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.Assert.*;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.*;
+
+public class RedisOwnershipOperationsTest {
+    private RedisProvider redisProvider;
+    private RedisAPI redisAPI;
+    private RedisService redisService;
+
+    @Before
+    public void setUp() {
+        redisProvider = mock(RedisProvider.class);
+        redisAPI = mock(RedisAPI.class);
+        when(redisProvider.redis()).thenReturn(Future.succeededFuture(redisAPI));
+        redisService = new RedisService(null, redisProvider, mock(RedisquesConfigurationProvider.class));
+    }
+
+    @Test
+    public void releaseOwnershipUsesSingleKeyCompareAndDelete() {
+        Response response = integerResponse("1");
+        when(redisAPI.eval(anyList())).thenReturn(Future.succeededFuture(response));
+
+        Future<Boolean> result = redisService.releaseOwnership("lease:key", "owner-a");
+
+        assertTrue(result.succeeded());
+        assertEquals(Boolean.TRUE, result.result());
+        List<String> args = capturedEvalArgs();
+        assertEquals("1", args.get(1));
+        assertEquals(Arrays.asList("lease:key", "owner-a"), args.subList(2, args.size()));
+        assertTrue(args.get(0).contains("redis.call('GET', KEYS[1])"));
+        assertTrue(args.get(0).contains("redis.call('DEL', KEYS[1])"));
+    }
+
+    @Test
+    public void renewOwnershipUsesSingleKeyAndReturnsFalseForUnchangedOwnerMismatch() {
+        Response response = integerResponse("0");
+        when(redisAPI.eval(anyList())).thenReturn(Future.succeededFuture(response));
+
+        Future<Boolean> result = redisService.renewOwnership("lease:key", "owner-a", 4500);
+
+        assertTrue(result.succeeded());
+        assertEquals(Boolean.FALSE, result.result());
+        List<String> args = capturedEvalArgs();
+        assertEquals("1", args.get(1));
+        assertEquals(Arrays.asList("lease:key", "owner-a", "4500"), args.subList(2, args.size()));
+        assertTrue(args.get(0).contains("redis.call('PEXPIRE', KEYS[1], ARGV[2])"));
+    }
+
+    @Test
+    public void refreshOwnershipReturnsOriginalOwnerResponse() {
+        Response owner = mock(Response.class);
+        when(redisAPI.eval(anyList())).thenReturn(Future.succeededFuture(owner));
+
+        Future<Response> result = redisService.refreshOwnershipAndGet("lease:key", "owner-a", 4500);
+
+        assertTrue(result.succeeded());
+        assertSame(owner, result.result());
+        List<String> args = capturedEvalArgs();
+        assertEquals("1", args.get(1));
+        assertEquals(Arrays.asList("lease:key", "owner-a", "4500"), args.subList(2, args.size()));
+        assertTrue(args.get(0).contains("return owner"));
+    }
+
+    @Test
+    public void ownershipCommandPropagatesRedisFailure() {
+        RuntimeException failure = new RuntimeException("Redis unavailable");
+        when(redisAPI.eval(anyList())).thenReturn(Future.failedFuture(failure));
+
+        Future<Boolean> result = redisService.releaseOwnership("lease:key", "owner-a");
+
+        assertTrue(result.failed());
+        assertSame(failure, result.cause());
+    }
+
+    @Test
+    public void ownershipCommandFailsForInvalidResponseInsteadOfTreatingItAsFalse() {
+        Response response = integerResponse("2");
+        when(redisAPI.eval(anyList())).thenReturn(Future.succeededFuture(response));
+
+        Future<Boolean> result = redisService.releaseOwnership("lease:key", "owner-a");
+
+        assertTrue(result.failed());
+        assertTrue(result.cause() instanceof IllegalStateException);
+    }
+
+    @Test
+    public void guardedLpopDoesNotSubmitWhenGuardTurnsFalseWhileRedisIsResolving() {
+        Promise<RedisAPI> redisPromise = Promise.promise();
+        when(redisProvider.redis()).thenReturn(redisPromise.future());
+        AtomicBoolean maySubmit = new AtomicBoolean(true);
+
+        Future<Response> result = redisService.lpop(Arrays.asList("list:key"), maySubmit::get);
+        maySubmit.set(false);
+        redisPromise.complete(redisAPI);
+
+        assertTrue(result.failed());
+        assertTrue(result.cause().getMessage().contains("LPOP submission denied"));
+        verify(redisAPI, never()).lpop(anyList());
+    }
+
+    @Test
+    public void guardedOwnershipRenewDoesNotSubmitWhenGuardTurnsFalseWhileRedisIsResolving() {
+        Promise<RedisAPI> redisPromise = Promise.promise();
+        when(redisProvider.redis()).thenReturn(redisPromise.future());
+        AtomicBoolean maySubmit = new AtomicBoolean(true);
+
+        Future<Boolean> result = redisService.renewOwnership("lease:key", "owner-a", 4500, maySubmit::get);
+        maySubmit.set(false);
+        redisPromise.complete(redisAPI);
+
+        assertTrue(result.failed());
+        assertTrue(result.cause().getMessage().contains("Ownership renewal submission denied"));
+        verify(redisAPI, never()).eval(anyList());
+    }
+
+    @Test
+    public void guardedOwnershipRefreshDoesNotSubmitWhenGuardTurnsFalseWhileRedisIsResolving() {
+        Promise<RedisAPI> redisPromise = Promise.promise();
+        when(redisProvider.redis()).thenReturn(redisPromise.future());
+        AtomicBoolean maySubmit = new AtomicBoolean(true);
+
+        Future<Response> result = redisService.refreshOwnershipAndGet("lease:key", "owner-a", 4500, maySubmit::get);
+        maySubmit.set(false);
+        redisPromise.complete(redisAPI);
+
+        assertTrue(result.failed());
+        assertTrue(result.cause().getMessage().contains("Ownership refresh submission denied"));
+        verify(redisAPI, never()).eval(anyList());
+    }
+
+    @Test
+    public void guardedBatchDoesNotSubmitWhenGuardTurnsFalseWhileConnectionIsResolving() {
+        Promise<RedisConnection> connectionPromise = Promise.promise();
+        RedisConnection connection = mock(RedisConnection.class);
+        when(redisProvider.redisConnection()).thenReturn(connectionPromise.future());
+        AtomicBoolean maySubmit = new AtomicBoolean(true);
+
+        Future<List<Response>> result = redisService.batch(
+                Collections.singletonList(Request.cmd(Command.GET).arg("key")), maySubmit::get);
+        maySubmit.set(false);
+        connectionPromise.complete(connection);
+
+        assertTrue(result.failed());
+        assertTrue(result.cause().getMessage().contains("Redis batch submission denied"));
+        verify(connection, never()).batch(anyList());
+    }
+
+    private List<String> capturedEvalArgs() {
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<String>> captor = ArgumentCaptor.forClass((Class) List.class);
+        verify(redisAPI).eval(captor.capture());
+        return captor.getValue();
+    }
+
+    private Response integerResponse(String value) {
+        Response response = mock(Response.class);
+        when(response.toString()).thenReturn(value);
+        return response;
+    }
+}

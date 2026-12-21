@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 
-## [4.1.57-SNAPSHOT] - 2026-11-24
+## [4.1.62-SNAPSHOT] - 2026-12-21
 ### New features
 - Added new action:
     - rebalanceQueues: redistributes queue ownership across the active RedisQues verticle instances (see README). Supports `filter`, `dryRun`, `maxMovesPerRun` and `runningStateTimeoutMs`. Runs that move queues are exclusive across the whole cluster (Redis lock `<redisPrefix>rebalance:lock`); a concurrent request is answered with `"errorType": "rebalance in progress"`.
@@ -13,8 +13,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Important notes
 - Breaking change: the `getQueueRunningStates` reply of each instance changed its shape to `{"consumerId": <str>, "queues": {<queueName>: <state>}}` (previously the queue states were the top level object).
-- Breaking change: the event bus address used to collect running states is now `<redisPrefix>-runningState` instead of `<address>-runningState`, so that the request reaches every instance in the cluster. Rolling upgrades from versions before 4.1.57 are therefore not compatible: during mixed-version operation `getQueueRunningStates` and `rebalanceQueues` only see the already upgraded nodes, and queue-size statistics may temporarily fall back to Redis `LLEN`. Upgrade all nodes before triggering `rebalanceQueues`.
+- Breaking change: the event bus address used to collect running states is now `<redisPrefix>-runningState` instead of `<address>-runningState`, so that the request reaches every instance in the cluster. Rolling upgrades from versions before 4.1.62 are therefore not compatible: during mixed-version operation `getQueueRunningStates` and `rebalanceQueues` only see the already upgraded nodes, and queue-size statistics may temporarily fall back to Redis `LLEN`. Upgrade all nodes before triggering `rebalanceQueues`.
 - `rebalanceQueues` is never triggered automatically; it only runs when the operation is sent to the event bus.
+
+## [4.1.61-SNAPSHOT] - 2026-12-14
+### Bugfixes
+- The HTTP monitor no longer reports `size: 0` (or hides the queue without `emptyQueues=true`) for a locked, non-empty
+  queue after the consumer detects the lock (#440). When the consumer detects a lock, it now refreshes the queue's item
+  count from Redis (`LLEN`) instead of resetting it to 0. If that lookup fails, the last recorded count is kept. A late
+  `LLEN` reply is ignored when the queue state was removed or replaced in the meantime.
+
+## [4.1.59-SNAPSHOT] - 2026-12-08
+### New features
+- Per-queue configurations support an optional `priority` (0-100, default 50). When several configurations match a queue,
+  each setting is taken from the matching configuration with the highest priority that defines it; ties are broken by
+  config name. Previously the winner was arbitrary. A priority outside 0-100 is rejected: `setPerQueueConfiguration`
+  replies with an error (the existing config stays unchanged) and static `queueConfigurations` fail to load.
+
+### Bugfixes
+- Per-queue configurations are now keyed by config name instead of pattern internally, so configurations sharing the same
+  pattern no longer overwrite each other's settings.
+- `QueueConfigurationProvider#removeQueueConfiguration(String)` now also removes the config's settings on the instance
+  executing the delete (previously only the other instances cleaned them up, the local one kept them until restart).
+- Enqueue with an enqueue patrol limit no longer waits the full running-state collection timeout (2 s) per request.
+  `QueueStatisticsCollector#getApproximateQueueSize(String)` now serves the size from a local cache that is refreshed
+  in the background every 30 s (started lazily on first use). The size may therefore be up to one refresh interval stale,
+  and is reported as 0 until the first refresh has completed (fail-open). A failed refresh keeps the previously cached sizes.
 
 ## [4.1.54-SNAPSHOT] - 2026-07-20
 ### New features

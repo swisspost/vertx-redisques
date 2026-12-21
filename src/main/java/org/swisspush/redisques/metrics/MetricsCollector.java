@@ -24,6 +24,7 @@ import org.swisspush.redisques.util.MetricTags;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 import static org.swisspush.redisques.util.DebugInfo.__WHERE__;
 import static org.swisspush.redisques.util.RedisquesAPI.*;
@@ -41,17 +42,26 @@ public class MetricsCollector {
     private final String UPDATE_MAX_QUEUE_SIZE_LOCK;
     private final String UPDATE_QUEUE_STATE_COUNT_LOCK;
 
-    private final AtomicLong activeQueuesCount = new AtomicLong(0);
-    private final AtomicLong maxQueueSize = new AtomicLong(0);
+    private final AtomicLong activeQueuesCount;
+    private final AtomicLong maxQueueSize;
     private final AtomicLong queueStateReadyCount = new AtomicLong(0);
     private final AtomicLong queueStateConsumingCount = new AtomicLong(0);
 
     public MetricsCollector(Vertx vertx, KeyspaceHelper keyspaceHelper,
                             String identifier, MeterRegistry meterRegistry, Lock lock, long metricCollectIntervalSec) {
+        this(vertx, keyspaceHelper, identifier, meterRegistry, lock, metricCollectIntervalSec,
+                new AtomicLong(), new AtomicLong(), true);
+    }
+
+    MetricsCollector(Vertx vertx, KeyspaceHelper keyspaceHelper, String identifier, MeterRegistry meterRegistry,
+                     Lock lock, long metricCollectIntervalSec, AtomicLong activeQueuesCount,
+                     AtomicLong maxQueueSize, boolean registerGauges) {
         this.vertx = vertx;
         this.keyspaceHelper = keyspaceHelper;
         this.lock = lock;
         this.metricCollectIntervalMs = metricCollectIntervalSec * 1000;
+        this.activeQueuesCount = activeQueuesCount;
+        this.maxQueueSize = maxQueueSize;
 
         String id = identifier;
 
@@ -69,30 +79,34 @@ public class MetricsCollector {
         UPDATE_MAX_QUEUE_SIZE_LOCK = "updateMaxQueueSizeLock_" + hostName + "_"  + id;
         UPDATE_QUEUE_STATE_COUNT_LOCK = "updateQueueStateCount" + hostName + "_"  + id;
 
-        Gauge.builder(MetricMeter.ACTIVE_QUEUES.getId(), activeQueuesCount, AtomicLong::get)
-                .tag(MetricTags.IDENTIFIER.getId(), id)
-                .description(MetricMeter.ACTIVE_QUEUES.getDescription())
-                .register(meterRegistry);
-
-        Gauge.builder(MetricMeter.MAX_QUEUE_SIZE.getId(), maxQueueSize, AtomicLong::get)
-                .tag(MetricTags.IDENTIFIER.getId(), id)
-                .description(MetricMeter.MAX_QUEUE_SIZE.getDescription())
-                .register(meterRegistry);
-
-        Gauge.builder(MetricMeter.QUEUE_STATE_READY_SIZE.getId(), queueStateReadyCount, AtomicLong::get)
-                .tag(MetricTags.IDENTIFIER.getId(), id)
-                .description(MetricMeter.QUEUE_STATE_READY_SIZE.getDescription())
-                .register(meterRegistry);
-
-        Gauge.builder(MetricMeter.QUEUE_STATE_CONSUMING_SIZE.getId(), queueStateConsumingCount, AtomicLong::get)
-                .tag(MetricTags.IDENTIFIER.getId(), id)
-                .description(MetricMeter.QUEUE_STATE_CONSUMING_SIZE.getDescription())
-                .register(meterRegistry);
-
+        if (registerGauges) {
+            ensureNoGauge(meterRegistry, MetricMeter.ACTIVE_QUEUES.getId(), id);
+            ensureNoGauge(meterRegistry, MetricMeter.MAX_QUEUE_SIZE.getId(), id);
+            ensureNoGauge(meterRegistry, MetricMeter.QUEUE_STATE_READY_SIZE.getId(), id);
+            ensureNoGauge(meterRegistry, MetricMeter.QUEUE_STATE_CONSUMING_SIZE.getId(), id);
+            Gauge.builder(MetricMeter.ACTIVE_QUEUES.getId(), activeQueuesCount, AtomicLong::get)
+                    .tag(MetricTags.IDENTIFIER.getId(), id).description(MetricMeter.ACTIVE_QUEUES.getDescription()).register(meterRegistry);
+            Gauge.builder(MetricMeter.MAX_QUEUE_SIZE.getId(), maxQueueSize, AtomicLong::get)
+                    .tag(MetricTags.IDENTIFIER.getId(), id).description(MetricMeter.MAX_QUEUE_SIZE.getDescription()).register(meterRegistry);
+            Gauge.builder(MetricMeter.QUEUE_STATE_READY_SIZE.getId(), queueStateReadyCount, AtomicLong::get)
+                    .tag(MetricTags.IDENTIFIER.getId(), id).description(MetricMeter.QUEUE_STATE_READY_SIZE.getDescription()).register(meterRegistry);
+            Gauge.builder(MetricMeter.QUEUE_STATE_CONSUMING_SIZE.getId(), queueStateConsumingCount, AtomicLong::get)
+                    .tag(MetricTags.IDENTIFIER.getId(), id).description(MetricMeter.QUEUE_STATE_CONSUMING_SIZE.getDescription()).register(meterRegistry);
+        }
 
     }
 
+    private static void ensureNoGauge(MeterRegistry registry, String name, String id) {
+        if (registry.find(name).tag(MetricTags.IDENTIFIER.getId(), id).gauge() != null) {
+            throw new IllegalStateException("Metrics gauge already registered: " + name + " (" + id + ")");
+        }
+    }
+
     public Future<Void> updateActiveQueuesCount() {
+        return updateActiveQueuesCount(body -> activeQueuesCount.set(body.getLong(VALUE)));
+    }
+
+    Future<Void> updateActiveQueuesCount(Consumer<JsonObject> applyResult) {
         final Promise<Void> promise = Promise.promise();
         acquireLock(UPDATE_ACTIVE_QUEUES_LOCK, createToken(UPDATE_ACTIVE_QUEUES_LOCK)).onComplete(lockEvent -> {
             if (lockEvent.failed()) {
@@ -105,7 +119,7 @@ public class MetricsCollector {
                     if (reply.failed()) {
                         log.warn("TODO error handling", reply.cause());
                     } else if (reply.succeeded() && OK.equals(reply.result().body().getString(STATUS))) {
-                        activeQueuesCount.set(reply.result().body().getLong(VALUE));
+                        applyResult.accept(reply.result().body());
                     } else {
                         log.warn("Error gathering count of active queues. Cause: {}", reply.result().body().getString(MESSAGE));
                     }
@@ -119,6 +133,10 @@ public class MetricsCollector {
     }
 
     public Future<Void> updateMaxQueueSize() {
+        return updateMaxQueueSize(body -> maxQueueSize.set(extractMaxQueueSize(body)));
+    }
+
+    Future<Void> updateMaxQueueSize(Consumer<JsonObject> applyResult) {
         final Promise<Void> promise = Promise.promise();
         acquireLock(UPDATE_MAX_QUEUE_SIZE_LOCK, createToken(UPDATE_MAX_QUEUE_SIZE_LOCK)).onComplete(lockEvent -> {
             if (lockEvent.failed()) {
@@ -131,7 +149,7 @@ public class MetricsCollector {
                     if (reply.failed()) {
                         log.warn("TODO error handling", reply.cause());
                     } else if (reply.succeeded() && OK.equals(reply.result().body().getString(STATUS))) {
-                        extractMaxQueueSize(reply.result().body());
+                        applyResult.accept(reply.result().body());
                     } else {
                         log.warn("Error gathering max queue size. Cause: {}", reply.result().body().getString(MESSAGE));
                     }
@@ -145,6 +163,10 @@ public class MetricsCollector {
     }
 
     public Future<Void> updateMyQueuesStateCount() {
+        return updateMyQueuesStateCount(this::applyQueueStateCount);
+    }
+
+    Future<Void> updateMyQueuesStateCount(Consumer<JsonObject> applyResult) {
         final Promise<Void> promise = Promise.promise();
         acquireLock(UPDATE_QUEUE_STATE_COUNT_LOCK, createToken(UPDATE_QUEUE_STATE_COUNT_LOCK)).onComplete(lockEvent -> {
             if (lockEvent.failed()) {
@@ -157,12 +179,7 @@ public class MetricsCollector {
                     if (reply.failed()) {
                         log.warn("TODO error handling", reply.cause());
                     } else {
-                        JsonObject jsonObject = reply.result().body();
-                        Long readyCount = jsonObject.getLong(QueueState.READY.name());
-                        Long consumingCount = jsonObject.getLong(QueueState.CONSUMING.name());
-
-                        queueStateReadyCount.set(readyCount == null ? 0 : readyCount);
-                        queueStateReadyCount.set(consumingCount == null ? 0 : consumingCount);
+                        applyResult.accept(reply.result().body());
                     }
                     promise.complete();
                 });
@@ -173,31 +190,56 @@ public class MetricsCollector {
         return promise.future();
     }
 
-    private void extractMaxQueueSize(JsonObject result){
+    Future<Boolean> acquireQueueStateCountLock() {
+        return acquireLock(UPDATE_QUEUE_STATE_COUNT_LOCK, createToken(UPDATE_QUEUE_STATE_COUNT_LOCK));
+    }
+
+    Future<Void> requestMyQueuesStateCount(Consumer<JsonObject> applyResult) {
+        Promise<Void> promise = Promise.promise();
+        vertx.eventBus().request(keyspaceHelper.getMetricsCollectorAddress(), null, reply -> {
+            if (reply.failed()) {
+                log.warn("Failed to gather queue state count from {}", keyspaceHelper.getMetricsCollectorAddress(), reply.cause());
+            } else {
+                applyResult.accept((JsonObject) reply.result().body());
+            }
+            promise.complete();
+        });
+        return promise.future();
+    }
+
+    void applyQueueStateCount(JsonObject jsonObject) {
+        Long readyCount = jsonObject.getLong(QueueState.READY.name());
+        Long consumingCount = jsonObject.getLong(QueueState.CONSUMING.name());
+        queueStateReadyCount.set(readyCount == null ? 0 : readyCount);
+        queueStateConsumingCount.set(consumingCount == null ? 0 : consumingCount);
+    }
+
+    long readyCount() { return queueStateReadyCount.get(); }
+    long consumingCount() { return queueStateConsumingCount.get(); }
+
+    long extractMaxQueueSize(JsonObject result){
         JsonObject valueObj = result.getJsonObject(VALUE);
         if (valueObj == null) {
             log.warn("No value found in monitor result. Set max queue size to 0");
-            maxQueueSize.set(0);
-            return;
+            return 0;
         }
         JsonArray queuesJsonArr = valueObj.getJsonArray(QUEUES);
         if (queuesJsonArr == null || queuesJsonArr.isEmpty()) {
             log.debug("No queues found. Set max queue size to 0");
-            maxQueueSize.set(0);
-            return;
+            return 0;
         }
 
         JsonObject item0 = queuesJsonArr.getJsonObject(0);
         if(item0 != null) {
             Long queueSize = item0.getLong(MONITOR_QUEUE_SIZE);
             if(queueSize != null) {
-                maxQueueSize.set(queueSize);
+                return queueSize;
             } else {
                 log.warn("No queue size found in queue entry. Set max queue size to 0");
-                maxQueueSize.set(0);
+                return 0;
             }
         }
-
+        return maxQueueSize.get();
     }
 
     private Future<Boolean> acquireLock(String lock, String token) {

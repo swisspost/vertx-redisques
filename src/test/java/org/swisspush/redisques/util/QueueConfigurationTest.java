@@ -18,6 +18,8 @@ public class QueueConfigurationTest {
         context.assertEquals(0, queueConfiguration.getMaxQueueEntries());
         context.assertEquals(0.0F, queueConfiguration.getEnqueueDelayFactorMillis());
         context.assertEquals(0, queueConfiguration.getEnqueueMaxDelayMillis());
+        context.assertEquals(50, queueConfiguration.getPriority());
+        context.assertEquals(50, queueConfiguration.asJsonObject().getInteger("priority"));
     }
 
     @Test
@@ -38,6 +40,11 @@ public class QueueConfigurationTest {
         context.assertEquals(1, jsonObject.getInteger("maxQueueEntries"));
     }
 
+    @Test(expected = IllegalArgumentException.class)
+    public void testQueueConfiguration_FromJsonObjectInvalidPriority() {
+        QueueConfiguration.fromJsonObject(new JsonObject().put("pattern", "q.*").put("priority", 101));
+    }
+
     @Test
     public void testQueueConfiguration_FromJsonObject(TestContext context) {
         JsonObject jsonObject = new JsonObject();
@@ -51,10 +58,12 @@ public class QueueConfigurationTest {
         jsonObject.put("maxQueueEntries", 11);
         jsonObject.put("enqueueDelayFactorMillis", 22);
         jsonObject.put("enqueueMaxDelayMillis", 33);
+        jsonObject.put("priority", 70);
 
 
         QueueConfiguration queueConfiguration = QueueConfiguration.fromJsonObject(jsonObject);
         context.assertNotNull(queueConfiguration);
+        context.assertEquals(70, queueConfiguration.getPriority());
         context.assertEquals("queue-in-myserver.*", queueConfiguration.getPattern());
         context.assertEquals(2, queueConfiguration.getRetryIntervals().length);
         context.assertEquals(11, queueConfiguration.getMaxQueueEntries());

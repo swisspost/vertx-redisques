@@ -1,6 +1,7 @@
 package org.swisspush.redisques;
 
 import io.vertx.core.DeploymentOptions;
+import io.vertx.core.Handler;
 import io.vertx.core.Vertx;
 import io.vertx.core.eventbus.MessageConsumer;
 import io.vertx.core.json.JsonObject;
@@ -33,7 +34,9 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
 
     @BeforeClass
     public static void deployRedisques(TestContext context) {
-        deployRedisques(context, 2);
+        vertx = Vertx.vertx();
+        jedis = new Jedis("localhost", 6379, 5000);
+        deployRedisques(context, 2, null);
     }
 
     @After
@@ -41,8 +44,7 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
         vertx.close(context.asyncAssertSuccess());
     }
 
-    protected static void deployRedisques(TestContext context, int refreshPeriod) {
-        vertx = Vertx.vertx();
+    protected static void deployRedisques(TestContext context, int refreshPeriod, Handler<Void> onDeployed) {
         JsonObject config = RedisquesConfiguration.with()
                 .redisPrefix(CUSTOM_REDIS_KEY_PREFIX)
                 .processorAddress("processor-address")
@@ -56,17 +58,16 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
             deploymentId = event;
             keyspaceHelper =  redisQues.getKeyspaceHelper();
             log.info("vert.x Deploy - {} was successful.", redisQues.getClass().getSimpleName());
-            jedis = new Jedis("localhost", 6379, 5000);
+            if (onDeployed != null) {
+                onDeployed.handle(null);
+            }
         }));
     }
 
 
     /**
-     *  This test checks if existing queues are processed after a restart of the redisque verticle.
-     *  The important point is, that we wait long enough, that the consumer key expires.
-     *  So there will be no consumer registered in redis and because of the clean state of redisques,
-     *  there is no consumer registered in the redisques verticle too.
-     *  We have to rely onto the check function of RediesQues.
+     *  This test checks if an existing queue is processed after the redisques verticle is redeployed.
+     *  The graceful undeploy removes the owner registration, so the queue must be recovered by check.
      */
     @Test
     public void notActiveQueueActivatedThroughCheckAfterRedeploy(TestContext context) {
@@ -75,15 +76,11 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
 
         final MessageConsumer<JsonObject> queueProcessor = vertx.eventBus().consumer("processor-address");
 
-        // we don't reply here, this leads redisques in the consuming state
         queueProcessor.handler(message -> {
 
             // assert the values we sent too
             context.assertEquals("check-queue", message.body().getString("queue"));
             context.assertEquals("hello", message.body().getString("payload"));
-
-            // tell redisques, that the processing was not successfull
-            message.reply(new JsonObject().put(STATUS, ERROR));
 
             // assert that there is a consumer assigned
             String consumer = jedis.get(getConsumersRedisKeyPrefix() + "check-queue");
@@ -93,51 +90,55 @@ public class RedisQuesProcessorRedeployTest extends AbstractTestCase {
             String queueValueInRedis = jedis.lindex(getQueuesRedisKeyPrefix() + "check-queue", 0);
             context.assertEquals("hello", queueValueInRedis);
 
-            // undeploy redisques to simulate a server restart
-            vertx.undeploy(deploymentId, res -> {
-                if (! res.succeeded()) {
-                    throw new IllegalStateException("couldn't redeploy redisques", res.cause());
-                }
+            // Unregister the old processor before replying so it cannot receive a retry.
+            queueProcessor.unregister(context.asyncAssertSuccess(unregistered -> {
+                message.reply(new JsonObject().put(STATUS, ERROR));
 
-                // we have to wait long enough, that the redisques consumer key expires
-                sleep(3000);
-                deployRedisques(context, 1);
-                sleep(3000);
+                // Undeploy and redeploy on the same Vertx instance.
+                vertx.undeploy(deploymentId, context.asyncAssertSuccess(undeployed -> {
+                    // Keep the periodic check out of the way; this test triggers check explicitly.
+                    deployRedisques(context, 60, deployed -> {
+                        // The failed head is still persisted, but graceful undeploy removed its owner.
+                        context.assertNull(jedis.get(getConsumersRedisKeyPrefix() + "check-queue"));
+                        context.assertEquals("hello", jedis.lindex(getQueuesRedisKeyPrefix() + "check-queue", 0));
 
-                // reregister the processor
-                final MessageConsumer<JsonObject>  queueProcessorAfterRedeploy = vertx.eventBus().consumer("processor-address");
-                queueProcessorAfterRedeploy.handler(messageAfterRedeploy -> {
-                    message.reply(new JsonObject().put(STATUS, OK));
-                    // end the test
-                    async.complete();
-                });
+                        final MessageConsumer<JsonObject> queueProcessorAfterRedeploy = vertx.eventBus().consumer("processor-address");
+                        queueProcessorAfterRedeploy.handler(messageAfterRedeploy -> {
+                            context.assertEquals("check-queue", messageAfterRedeploy.body().getString("queue"));
+                            context.assertEquals("hello", messageAfterRedeploy.body().getString("payload"));
+                            messageAfterRedeploy.reply(new JsonObject().put(STATUS, OK));
+                            queueProcessorAfterRedeploy.unregister(context.asyncAssertSuccess(unregisteredProcessor -> async.complete()));
+                        });
 
-                // assert that the consumer is null
-                String consumerAfterRedeploy = jedis.get(getConsumersRedisKeyPrefix() + "check-queue");
-                context.assertNull(consumerAfterRedeploy);
-
-                // execute check operation, which registers a new consumer to the existing queue and process the queue
-                final JsonObject operation = buildCheckOperation();
-                eventBusSend(operation, reply -> {
-                    if (reply.failed()) {
-                        context.fail(reply.cause());
-                        return;
-                    }
-                    context.assertEquals(OK, reply.result().body().getString(STATUS));
-                });
-            });
-
+                        queueProcessorAfterRedeploy.completionHandler(registered -> {
+                            if (registered.failed()) {
+                                context.fail(registered.cause());
+                                return;
+                            }
+                            // Model an inactive queue without waiting three refresh periods.
+                            jedis.zadd(keyspaceHelper.getQueuesKey(), 0, "check-queue");
+                            context.assertEquals(0.0, jedis.zscore(keyspaceHelper.getQueuesKey(), "check-queue"));
+                            // check is fire-and-forget; successful processor delivery proves it ran.
+                            vertx.eventBus().send(getRedisquesAddress(), buildCheckOperation());
+                        });
+                    });
+                }));
+            }));
         });
 
-        final JsonObject operation = buildEnqueueOperation("check-queue", "hello");
-        eventBusSend(operation, reply -> context.assertEquals(OK, reply.result().body().getString(STATUS)));
-    }
-
-    private void sleep(int millis) {
-        try {
-            Thread.sleep(millis);
-        } catch (InterruptedException e) {
-            throw new IllegalStateException("can not handle interrups on sleeps");
-        }
+        queueProcessor.completionHandler(registered -> {
+            if (registered.failed()) {
+                context.fail(registered.cause());
+                return;
+            }
+            final JsonObject operation = buildEnqueueOperation("check-queue", "hello");
+            eventBusSend(operation, reply -> {
+                if (reply.failed()) {
+                    context.fail(reply.cause());
+                    return;
+                }
+                context.assertEquals(OK, reply.result().body().getString(STATUS));
+            });
+        });
     }
 }
