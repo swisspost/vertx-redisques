@@ -402,7 +402,7 @@
         <log4j.version>2.20.0</log4j.version>
         <mockito.version>5.8.0</mockito.version>
         <junit.version>4.13.2</junit.version>
-        <guava.version>33.1.0-jre</guava.version>
+        <guava.version>33.7.2-jre</guava.version>
         <awaitility.version>4.2.0</awaitility.version>
         <jedis.version>3.7.0</jedis.version>
         <rest-assured.version>5.4.0</rest-assured.version>
