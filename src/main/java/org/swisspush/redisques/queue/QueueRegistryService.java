@@ -770,7 +770,7 @@ public class QueueRegistryService {
                             continue;
                         }
                         queueNames.add(entry.getKey());
-                        checkedStates.put(entry.getKey(), new QueueConsumerRunner.ObservedQueueState(queueConsumerRunner.getMyQueues().get(entry.getKey())));
+                        checkedStates.put(entry.getKey(), new QueueConsumerRunner.ObservedQueueState(state));
                     }
                     if (queueNames.isEmpty()) {
                         log.trace("nothing to be done for this entry");
@@ -932,6 +932,7 @@ public class QueueRegistryService {
             return Future.succeededFuture();
         }
         log.trace("RedisQues unregister consumers queue: {}", queueName);
+        final QueueConsumerRunner.ObservedQueueState observedState = new QueueConsumerRunner.ObservedQueueState(expectedState);
         Promise<Void> promise = Promise.promise();
         promise.future().onComplete(result -> {
             if (!isStopping()) {
@@ -956,7 +957,7 @@ public class QueueRegistryService {
                     promise.fail(releaseResult.cause());
                     return;
                 }
-                if (!queueConsumerRunner.getMyQueues().remove(queueName, expectedState)) {
+                if (!queueConsumerRunner.removeMyQueuesStateIfUnchanged(queueName, observedState)) {
                     promise.fail("Queue state changed during unregister for " + queueName);
                     return;
                 }
@@ -1019,10 +1020,11 @@ public class QueueRegistryService {
             return Future.failedFuture("Shutdown deadline expired before releasing " + queueName);
         }
         pendingStopOwnershipReleases.add(queueName);
+        final QueueConsumerRunner.ObservedQueueState observedState = new QueueConsumerRunner.ObservedQueueState(expectedState);
         return redisService.releaseOwnership(consumerKey, keyspaceHelper.getVerticleUid()).compose(released -> {
             // A completed conditional release can update bookkeeping after timeout, but the terminal
             // shutdown future remains failed and this queue is never dispatched again.
-            removeStoppedQueueState(queueName, expectedState);
+            removeStoppedQueueState(queueName, observedState);
             if (Boolean.TRUE.equals(released)) {
                 metrics.perQueueMetricsRemove(queueName);
             }
@@ -1030,8 +1032,8 @@ public class QueueRegistryService {
         }).onComplete(ignored -> pendingStopOwnershipReleases.remove(queueName));
     }
 
-    private void removeStoppedQueueState(String queueName, QueueProcessingState expectedState) {
-        if (queueConsumerRunner.getMyQueues().remove(queueName, expectedState)) {
+    private void removeStoppedQueueState(String queueName, QueueConsumerRunner.ObservedQueueState observedState) {
+        if (queueConsumerRunner.removeMyQueuesStateIfUnchanged(queueName, observedState)) {
             queueStatsService.dequeueStatisticRemoveFromLocal(queueName);
         }
     }
@@ -1461,7 +1463,11 @@ public class QueueRegistryService {
         });
     }
 
-    /** A consumer is alive as long as its heartbeat in Redis is not older than the alive consumer live time. */
+    /**
+     * A consumer is alive as long as its heartbeat in Redis is not older than the alive consumer live time.
+     * The heartbeat is written with the clock of its owner and compared with the local clock, the same assumption
+     * as in the {@code ZREMRANGEBYSCORE} cleanup of {@code updateConsumerIdAndRemoveExpired}.
+     */
     private Future<Boolean> hasFreshHeartbeat(String consumer) {
         return redisService.zscore(keyspaceHelper.getAliveConsumersKey(), consumer).map(score ->
                 score != null

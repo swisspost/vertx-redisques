@@ -16,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   queue which this node acquired again meanwhile. During a rolling upgrade the protection is complete only once all
   instances run this version.
   Items are compared by content, so two directly consecutive items with byte-identical payloads are not distinguished.
+  Behaviour change: if the head item is replaced (`LSET` via the replace-queue-item API) while it is being processed, the
+  replacement no longer matches and is delivered again after the acknowledgement; before, the blind `LPOP` dropped it.
 - A queue could stall without being consumed (#442). An instance that owns a queue but has no local state for it (e.g.
   when an idle-queue release races with a new enqueue) now adopts the queue and consumes it, instead of waiting for the
   ownership lease to expire. A failed acknowledgement on a queue whose dispatch is blocked now resets the queue state to

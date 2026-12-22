@@ -214,6 +214,7 @@ public class QueueConsumerRunner {
                         // was dropped while the ownership was released and acquired again; ignoring the request would leave the
                         // queue unconsumed for as long as notifications keep extending the lease.
                         log.warn("Received request to consume from a queue I did not know about: {}", queueName);
+                        metrics.perQueueMetricsReg(queueName);
                         setMyQueuesStateReadyUnlessConsuming(queueName);
                         queueProcessingState = myQueues.get(queueName);
                     }
@@ -222,12 +223,6 @@ public class QueueConsumerRunner {
                     // Get the next message only once the previous has
                     // been completely processed
                     if (state != QueueState.CONSUMING) {
-                        setMyQueuesState(queueName, QueueState.CONSUMING);
-                        if (state == null) {
-                            // No previous state was stored. Maybe the
-                            // consumer was restarted
-                            log.warn("Received request to consume from a queue I did not know about: {}", queueName);
-                        }
                         // We have item, start to consuming
                         setMyQueuesState(queueName, QueueState.CONSUMING);
                         // identifies this read, a retry must only act while this exact state is still current
@@ -542,9 +537,9 @@ public class QueueConsumerRunner {
                     if (removeAnswer.result() > 0) {
                         metrics.dequeueCounterIncrement();
                         log.debug("RedisQues Message removed, queue {} is ready again", queueName);
-                    } else {
-                        // the same head was delivered more than once (e.g. after an ownership change); the other delivery already removed it
-                        log.warn("RedisQues processed items are no longer at the head of queue {}, nothing removed", queueName);
+                    } else if (!itemDigests.isEmpty()) {
+                        // Not necessarily a double delivery: the head may also have been replaced or trimmed while it was processed
+                        log.info("RedisQues processed items are no longer at the head of queue {}, nothing removed (possibly delivered twice)", queueName);
                     }
                     setMyQueuesStateIfCurrent(queueName, consumingState, QueueState.READY);
                     if (shouldStopDispatching(queueName)) {

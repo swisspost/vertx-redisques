@@ -171,7 +171,8 @@ public class RedisOwnershipOperationsIntegrationTest {
         byte[] notUtf8 = new byte[]{(byte) 0xC3, (byte) 0x28, 'x', (byte) 0xFF};
         jedis.rpush(queueKey.getBytes(StandardCharsets.UTF_8), notUtf8, "NEXT".getBytes(StandardCharsets.UTF_8));
 
-        List<String> digests = Collections.singletonList(RedisService.sha1Hex(notUtf8));
+        // the digest is taken from a real reply, as the consumer does it
+        List<String> digests = Collections.singletonList(RedisService.itemDigest(get(redisService.lindex(queueKey, "0"))));
 
         assertEquals(1L, (long) get(redisService.removeHeadIfUnchanged(queueKey, digests, () -> true)));
         assertEquals(Collections.singletonList("NEXT"), jedis.lrange(queueKey, 0, -1));

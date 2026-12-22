@@ -62,6 +62,7 @@ public class RedisService {
             "end; " +
             "redis.call('LTRIM', KEYS[1], count, -1); " +
             "return count";
+    private static final String REMOVE_HEAD_IF_UNCHANGED_SHA = sha1Hex(REMOVE_HEAD_IF_UNCHANGED_SCRIPT.getBytes(StandardCharsets.UTF_8));
 
     private static class RedisNode {
         String host;
@@ -165,6 +166,8 @@ public class RedisService {
      * Compare and removal are one atomic script on a single key, so a stale or repeated acknowledgement
      * (e.g. after an ownership change) does not remove a different item. Items are compared by content only,
      * so a repeated acknowledgement can still remove a directly following item with a byte-identical payload.
+     * The script is run by its SHA1 ({@code EVALSHA}) to keep the hot path small, and sent as {@code EVAL}
+     * (which also caches it) when the server does not know it yet.
      *
      * @param queueKey    list key of the queue
      * @param itemDigests {@link #itemDigest(Response) digests} of the dispatched items, in queue order
@@ -175,23 +178,38 @@ public class RedisService {
         if (itemDigests.isEmpty()) {
             return Future.succeededFuture(0L);
         }
-        List<String> args = new ArrayList<>(itemDigests.size() + 4);
-        args.add(REMOVE_HEAD_IF_UNCHANGED_SCRIPT);
-        args.add("1");
-        args.add(queueKey);
-        args.add(String.valueOf(itemDigests.size()));
-        args.addAll(itemDigests);
+        List<String> scriptArgs = new ArrayList<>(itemDigests.size() + 3);
+        scriptArgs.add("1");
+        scriptArgs.add(queueKey);
+        scriptArgs.add(String.valueOf(itemDigests.size()));
+        scriptArgs.addAll(itemDigests);
         return redis().compose(redisAPI -> {
             if (!maySubmit.getAsBoolean()) {
-                return Future.failedFuture("Head removal submission denied by guard");
+                return Future.<Response>failedFuture("Head removal submission denied by guard");
             }
-            return redisAPI.eval(args);
+            return redisAPI.evalsha(withFirstArg(REMOVE_HEAD_IF_UNCHANGED_SHA, scriptArgs)).recover(failure -> {
+                String message = failure.getMessage();
+                if (message == null || !message.contains("NOSCRIPT")) {
+                    return Future.failedFuture(failure);
+                }
+                if (!maySubmit.getAsBoolean()) {
+                    return Future.<Response>failedFuture("Head removal submission denied by guard");
+                }
+                return redisAPI.eval(withFirstArg(REMOVE_HEAD_IF_UNCHANGED_SCRIPT, scriptArgs));
+            });
         }).map(response -> {
             if (response == null) {
                 throw new IllegalStateException("Invalid Redis head removal response: null");
             }
             return response.toLong();
         });
+    }
+
+    private static List<String> withFirstArg(String first, List<String> rest) {
+        List<String> args = new ArrayList<>(rest.size() + 1);
+        args.add(first);
+        args.addAll(rest);
+        return args;
     }
 
     /**

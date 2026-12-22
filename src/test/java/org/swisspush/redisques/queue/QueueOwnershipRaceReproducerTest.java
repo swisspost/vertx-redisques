@@ -132,6 +132,8 @@ public class QueueOwnershipRaceReproducerTest {
         when(redis.get(newcomerKeys.getConsumersPrefix() + QUEUE))
                 .thenAnswer(call -> Future.succeededFuture(response(owner.get())));
         // Model Redis semantics only; production RedisService supplies the Lua scripts.
+        // The head removal script is first tried by its SHA, a cold script cache falls back to EVAL.
+        when(redis.evalsha(anyList())).thenReturn(Future.failedFuture("NOSCRIPT No matching script. Please use EVAL."));
         when(redis.eval(anyList())).thenAnswer(call -> {
             List<String> args = call.getArgument(0);
             String script = args.get(0);
@@ -301,7 +303,7 @@ public class QueueOwnershipRaceReproducerTest {
      * each of them extends the lease.
      */
     @Test(timeout = 10000)
-    public void testQueueReacquiredDuringIdleReleaseIsStillConsumed() {
+    public void testQueueReacquiredDuringIdleReleaseKeepsItsStateAndIsStillConsumed() {
         owner.set(NEWCOMER);
         QueueConsumerRunner runner = registry.getQueueConsumerRunner();
         QueueProcessingState idle = new QueueProcessingState(QueueState.READY, 0);
@@ -317,12 +319,13 @@ public class QueueOwnershipRaceReproducerTest {
         assertTrue("dispatching is blocked while the release is in progress", peeks.isEmpty());
 
         releaseReplies.get(0).complete(response("1"));
-        assertTrue(unregister.succeeded());
+        assertTrue("unregister must not complete over a queue which was acquired again", unregister.failed());
         assertEquals(NEWCOMER, owner.get());
+        assertSame("the state of the reacquired queue is kept", idle, runner.getMyQueues().get(QUEUE));
 
         runner.consume(QUEUE);
 
-        assertEquals("a queue owned by this node must be consumed even without a local state", 1, peeks.size());
+        assertEquals("a queue owned by this node must be consumed", 1, peeks.size());
     }
 
     /**
