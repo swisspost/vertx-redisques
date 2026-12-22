@@ -138,7 +138,11 @@ public class RedisService {
      *
      * @param args Redis list key
      * @return a {@link Future} containing the popped value, or null if empty
+     * @deprecated for use in tests only, not to be called from production code. Production removes items with
+     * the atomic, content-checked removal of dispatched items, so a stale or repeated acknowledgement
+     * cannot pop a different item.
      */
+    @Deprecated
     public Future<Response> lpop(List<String> args) {
         return lpop(args, () -> true);
     }
@@ -151,7 +155,11 @@ public class RedisService {
      * @param args Redis list key
      * @param maySubmit returns whether the destructive command may be submitted
      * @return a {@link Future} containing the popped value, or a failed future if submission is denied
+     * @deprecated for use in tests only, not to be called from production code. Production removes items with
+     * the atomic, content-checked removal of dispatched items, so a stale or repeated acknowledgement
+     * cannot pop a different item.
      */
+    @Deprecated
     public Future<Response> lpop(List<String> args, BooleanSupplier maySubmit) {
         return redis().compose(redisAPI -> {
             if (!maySubmit.getAsBoolean()) {
