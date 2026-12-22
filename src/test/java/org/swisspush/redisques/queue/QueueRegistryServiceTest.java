@@ -102,6 +102,11 @@ public class QueueRegistryServiceTest extends AbstractTestCase {
         vertx.close(context.asyncAssertSuccess());
     }
 
+    /** Asserts inside event-bus callbacks via the TestContext, so a failure ends the test instead of being swallowed. */
+    private void assertInMyQueues(TestContext context, QueueRegistryService service, String queue, boolean expected) {
+        context.assertEquals(expected, service.getQueueConsumerRunner().getMyQueues().containsKey(queue));
+    }
+
     private void waitMillis(long millis) {
         try {
             Thread.sleep(millis);
@@ -458,6 +463,24 @@ public class QueueRegistryServiceTest extends AbstractTestCase {
             context.assertEquals(Boolean.FALSE, result.get(2));
             context.assertEquals(Boolean.TRUE, result.get(3));
             context.assertEquals(Boolean.FALSE, result.get(4));
+            async.complete();
+        });
+    }
+
+    @Test
+    public void testPeriodicRefreshKeepsConsumingQueueTakenOverByAnotherOwner(TestContext context) {
+        Async async = context.async();
+        flushAll();
+        String queueName = "queue-consuming-taken-over";
+        jedis.set(redisQues.getKeyspaceHelper().getConsumersPrefix() + queueName, "another-owner");
+        QueueRegistryService queueRegistryService = redisQues.getQueueRegistryService();
+        QueueProcessingState consuming = new QueueProcessingState(QueueState.CONSUMING, System.currentTimeMillis());
+        queueRegistryService.getQueueConsumerRunner().getMyQueues().put(queueName, consuming);
+
+        // The periodic registration refresh runs every refreshPeriod (2s)
+        vertx.setTimer(3500, timerId -> {
+            assertInMyQueues(context, queueRegistryService, queueName, true);
+            context.assertTrue(consuming.isOwnershipLost());
             async.complete();
         });
     }

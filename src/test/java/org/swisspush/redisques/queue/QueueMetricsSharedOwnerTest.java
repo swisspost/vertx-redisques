@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public class QueueMetricsSharedOwnerTest {
 
     @Test
-    public void sharesFiveGaugesAndSumsContributionsUntilLastClose() {
+    public void sharesSixGaugesAndSumsContributionsUntilLastClose() {
         Vertx vertx = Vertx.vertx();
         MeterRegistry registry = new SimpleMeterRegistry();
         QueueMetrics first = metrics(vertx, registry, null, "redisques", "redisques:queues:", 60);
@@ -44,21 +44,21 @@ public class QueueMetricsSharedOwnerTest {
             first.initMicrometerMetrics();
             second.initMicrometerMetrics();
 
-            assertEquals(5, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
+            assertEquals(6, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
             first.setConsumerCounter(3);
             second.setConsumerCounter(4);
             assertEquals(7.0, gauge(registry, MetricMeter.QUEUE_CONSUMER_COUNT).value(), 0.0);
 
             first.stop();
             assertEquals(4.0, gauge(registry, MetricMeter.QUEUE_CONSUMER_COUNT).value(), 0.0);
-            assertEquals(5, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
+            assertEquals(6, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
             second.stop();
             assertTrue(registry.getMeters().stream().noneMatch(m -> m instanceof Gauge));
 
             QueueMetrics rejoined = metrics(vertx, registry, "default", "redisques", "redisques:queues:", 60);
             try {
                 rejoined.initMicrometerMetrics();
-                assertEquals(5, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
+                assertEquals(6, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
             } finally {
                 rejoined.stop();
             }
@@ -83,8 +83,8 @@ public class QueueMetricsSharedOwnerTest {
             first.initMicrometerMetrics();
             second.initMicrometerMetrics();
             third.initMicrometerMetrics();
-            assertEquals(10, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
-            assertEquals(5, otherRegistry.getMeters().stream().filter(m -> m instanceof Gauge).count());
+            assertEquals(12, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
+            assertEquals(6, otherRegistry.getMeters().stream().filter(m -> m instanceof Gauge).count());
             try {
                 incompatible.initMicrometerMetrics();
                 fail("expected incompatible shared metrics source to fail");
@@ -173,7 +173,7 @@ public class QueueMetricsSharedOwnerTest {
                     && gauge(registry, MetricMeter.ACTIVE_QUEUES, "lifecycle").value() == 70.0
                     && gauge(registry, MetricMeter.MAX_QUEUE_SIZE, "lifecycle").value() == 90.0
                     && globalRequests.get() >= requestsBeforeUndeploy + 4, 8);
-            assertEquals(5, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
+            assertEquals(6, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
             assertFalse("undeploy drains the held state request while the survivor keeps collecting",
                     firstUndeploy.isComplete());
 
@@ -250,7 +250,7 @@ public class QueueMetricsSharedOwnerTest {
             QueueMetrics retry = metrics(retryVertx, registry, "retry", "redisques", "redisques:queues:", 60);
             try {
                 retry.initMicrometerMetrics();
-                assertEquals(5, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
+                assertEquals(6, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
             } finally {
                 retry.stop();
                 retryVertx.close().toCompletionStage().toCompletableFuture().join();
@@ -276,7 +276,7 @@ public class QueueMetricsSharedOwnerTest {
             }
             registry.remove(conflictingMeter);
             metrics.initMicrometerMetrics();
-            assertEquals(5, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
+            assertEquals(6, registry.getMeters().stream().filter(m -> m instanceof Gauge).count());
         } finally {
             metrics.stop();
             vertx.close().toCompletionStage().toCompletableFuture().join();
@@ -303,7 +303,7 @@ public class QueueMetricsSharedOwnerTest {
 
             retry = metrics(vertx, registry, "remove-failure", "redisques", "redisques:queues:", 0);
             retry.initMicrometerMetrics();
-            assertEquals("fresh owner registers its consumer gauge", 1,
+            assertEquals("fresh owner registers its always-on gauges", 2,
                     registry.getMeters().stream().filter(meter -> meter instanceof Gauge).count());
             assertTrue(retry.stop().succeeded());
             assertTrue(registry.getMeters().stream().noneMatch(meter -> meter instanceof Gauge));

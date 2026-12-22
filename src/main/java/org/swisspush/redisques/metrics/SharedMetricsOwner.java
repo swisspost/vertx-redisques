@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
- * Shares the five process-wide queue gauges for participants using the same registry and identifier.
+ * Shares the process-wide queue gauges for participants using the same registry and identifier.
  * Participants must target the same logical Redisques source; the Redis backend itself cannot be verified here.
  */
 public final class SharedMetricsOwner {
@@ -44,6 +44,7 @@ public final class SharedMetricsOwner {
     private final AtomicLong readyQueues = new AtomicLong();
     private final AtomicLong consumingQueues = new AtomicLong();
     private final AtomicInteger consumers = new AtomicInteger();
+    private final AtomicInteger pendingRebalanceClaims = new AtomicInteger();
     private final List<Meter> ownedMeters = new ArrayList<>();
     private final Set<Participant> participants = new LinkedHashSet<>();
     private long intervalMs;
@@ -61,6 +62,7 @@ public final class SharedMetricsOwner {
         this.queuesKey = keyspaceHelper.getQueuesKey();
         this.queuesPrefix = keyspaceHelper.getQueuesPrefix();
         ensureNoGauge(MetricMeter.QUEUE_CONSUMER_COUNT);
+        ensureNoGauge(MetricMeter.REBALANCE_CLAIMS_PENDING);
         if (scheduled) {
             ensureNoGauge(MetricMeter.ACTIVE_QUEUES);
             ensureNoGauge(MetricMeter.MAX_QUEUE_SIZE);
@@ -75,6 +77,7 @@ public final class SharedMetricsOwner {
                 register(MetricMeter.QUEUE_STATE_CONSUMING_SIZE, consumingQueues, AtomicLong::get);
             }
             register(MetricMeter.QUEUE_CONSUMER_COUNT, consumers, AtomicInteger::get);
+            register(MetricMeter.REBALANCE_CLAIMS_PENDING, pendingRebalanceClaims, AtomicInteger::get);
         } catch (RuntimeException | Error failure) {
             removeOwnedMeters();
             throw failure;
@@ -353,6 +356,8 @@ public final class SharedMetricsOwner {
                 participant.closed = true;
                 consumers.addAndGet(-participant.consumerCount.get());
                 participant.consumerCount.set(0);
+                pendingRebalanceClaims.addAndGet(-participant.pendingClaims.get());
+                participant.pendingClaims.set(0);
                 long ready = 0, consuming = 0;
                 for (Participant remaining : participants) {
                     if (remaining.collector != null) {
@@ -422,6 +427,7 @@ public final class SharedMetricsOwner {
         private final Context context;
         private final MetricsCollector collector;
         private final AtomicInteger consumerCount = new AtomicInteger();
+        private final AtomicInteger pendingClaims = new AtomicInteger();
         private final Promise<Void> stopPromise = Promise.promise();
         private final Future<Void> stopFuture = stopPromise.future();
         private boolean closed;
@@ -443,6 +449,13 @@ public final class SharedMetricsOwner {
             synchronized (SharedMetricsOwner.this) {
                 if (closed) return;
                 consumers.addAndGet(count - consumerCount.getAndSet(count));
+            }
+        }
+
+        public void setPendingRebalanceClaims(int count) {
+            synchronized (SharedMetricsOwner.this) {
+                if (closed) return;
+                pendingRebalanceClaims.addAndGet(count - pendingClaims.getAndSet(count));
             }
         }
 

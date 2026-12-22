@@ -70,7 +70,7 @@ public class QueueMetricsTest {
 
             registry.remove(conflict);
             queueMetrics.initMicrometerMetrics();
-            assertEquals(5, registry.getMeters().stream().filter(meter -> meter instanceof Gauge).count());
+            assertEquals(6, registry.getMeters().stream().filter(meter -> meter instanceof Gauge).count());
             assertTrue(queueMetrics.stop().succeeded());
             assertTrue(registry.getMeters().stream().noneMatch(meter -> meter instanceof Gauge));
             verify(vertx, times(1)).setPeriodic(anyLong(), any());

@@ -12,6 +12,7 @@ import org.swisspush.redisques.exception.RedisQuesExceptionFactory;
 import org.swisspush.redisques.lock.Lock;
 import org.swisspush.redisques.lock.impl.RedisBasedLock;
 import org.swisspush.redisques.metrics.LongTaskTimerSamplePair;
+import org.swisspush.redisques.metrics.RebalanceMetrics;
 import org.swisspush.redisques.metrics.SharedMetricsOwner;
 import org.swisspush.redisques.util.MetricMeter;
 import org.swisspush.redisques.util.MetricTags;
@@ -28,9 +29,34 @@ public class QueueMetrics {
     private final KeyspaceHelper keyspaceHelper;
     private volatile MeterRegistry meterRegistry;
     private Counter dequeueCounter;
+    private volatile RebalanceMetrics rebalanceMetrics = new RebalanceMetrics(null, null);
     private final Lock lock;
     private SharedMetricsOwner.Participant metricsParticipant;
     private boolean metricsInitialized;
+
+    void rebalanceClaimRecoveryResult(String result) {
+        rebalanceMetrics.claimRecoveryResult(result);
+    }
+
+    void rebalanceQueueReleased() {
+        rebalanceMetrics.queueReleased();
+    }
+
+    void rebalanceQueueActivated() {
+        rebalanceMetrics.queueActivated();
+    }
+
+    void rebalanceQueueAbandoned() {
+        rebalanceMetrics.queueAbandoned();
+    }
+
+    /** Updates the gauge of claims this node holds that are neither activated nor rolled back yet. */
+    void setPendingRebalanceClaims(int num) {
+        if (metricsParticipant == null) {
+            return;
+        }
+        metricsParticipant.setPendingRebalanceClaims(num);
+    }
 
     void dequeueCounterIncrement() {
         if (dequeueCounter == null) {
@@ -142,6 +168,7 @@ public class QueueMetrics {
             String metricsIdentifier = cfg.getMicrometerMetricsIdentifier();
             if (metricsIdentifier == null || metricsIdentifier.isEmpty()) metricsIdentifier = "default";
             int metricRefreshPeriod = cfg.getMetricRefreshPeriod();
+            rebalanceMetrics = new RebalanceMetrics(meterRegistry, metricsIdentifier);
             dequeueCounter = Counter.builder(MetricMeter.DEQUEUE.getId())
                     .description(MetricMeter.DEQUEUE.getDescription()).tag(MetricTags.IDENTIFIER.getId(), metricsIdentifier).register(meterRegistry);
             metricsParticipant = SharedMetricsOwner.join(vertx, keyspaceHelper, metricsIdentifier, meterRegistry, lock, metricRefreshPeriod);
