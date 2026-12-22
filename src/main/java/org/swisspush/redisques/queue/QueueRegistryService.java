@@ -344,7 +344,7 @@ public class QueueRegistryService {
         aliveConsumers.add(keyspaceHelper.getVerticleUid());
 
         // keep key alive 2 times of refresh period
-        final long keyLiveTime = getConfiguration().getRefreshPeriod() * 1000L * 2;
+        final long keyLiveTime = getAliveConsumerLiveTimeMs();
 
         // add self into Redis with expiring time, without wait.
         updateConsumerIdAndRemoveExpired(keyspaceHelper.getVerticleUid(), keyLiveTime)
@@ -520,7 +520,7 @@ public class QueueRegistryService {
                             // the local map so the stop path can release it after pending registrations drain.
                             log.debug("RedisQues Now registered for queue {}", queueName);
                             metrics.perQueueMetricsReg(queueName);
-                            queueConsumerRunner.setMyQueuesState(queueName, QueueState.READY);
+                            queueConsumerRunner.setMyQueuesStateReadyUnlessConsuming(queueName);
                             if (!isStopping()) {
                                 queueConsumerRunner.consume(queueName);
                             }
@@ -631,10 +631,10 @@ public class QueueRegistryService {
                 queueNames.size(), consumerLockTime);
         final String consumersPrefix = keyspaceHelper.getConsumersPrefix();
         List<Future<Boolean>> renewals = new ArrayList<>(queueNames.size());
-        Map<String, QueueProcessingState> expectedStates = new HashMap<>();
+        Map<String, QueueConsumerRunner.ObservedQueueState> expectedStates = new HashMap<>();
         for (String queueName : queueNames) {
             String consumerKey = consumersPrefix + queueName;
-            expectedStates.put(queueName, queueConsumerRunner.getMyQueues().get(queueName));
+            expectedStates.put(queueName, new QueueConsumerRunner.ObservedQueueState(queueConsumerRunner.getMyQueues().get(queueName)));
             renewals.add(redisService.renewOwnership(consumerKey, keyspaceHelper.getVerticleUid(),
                     1000L * consumerLockTime, this::isRenewalAdmissionAllowed));
             metrics.perQueueMetricsRefresh(queueName);
@@ -651,8 +651,8 @@ public class QueueRegistryService {
                 if (Boolean.TRUE.equals(renewed)) {
                     queueConsumerRunner.updateLastRefreshRegistrationTimeStamp(queueName);
                 } else {
-                    QueueProcessingState expectedState = expectedStates.get(queueName);
-                    if (expectedState != null && queueConsumerRunner.getMyQueues().remove(queueName, expectedState)) {
+                    QueueConsumerRunner.ObservedQueueState expectedState = expectedStates.get(queueName);
+                    if (queueConsumerRunner.removeMyQueuesStateIfUnchanged(queueName, expectedState)) {
                         queueStatsService.dequeueStatisticRemoveFromLocal(queueName);
                     }
                 }
@@ -761,6 +761,8 @@ public class QueueRegistryService {
                 if (iter.hasNext()) {
                     Map<String, QueueProcessingState> mapPerSet = iter.next();
                     List<String> queueNames = new ArrayList<>(RedisService.MAX_COMMANDS_IN_BATCH);
+                    // the states this ownership check is about, a replaced state belongs to a newer operation
+                    Map<String, QueueConsumerRunner.ObservedQueueState> checkedStates = new HashMap<>();
                     for (Map.Entry<String, QueueProcessingState> entry : mapPerSet.entrySet()) {
                         QueueProcessingState state = entry.getValue();
                         if (state.getState() != QueueState.CONSUMING) {
@@ -768,6 +770,7 @@ public class QueueRegistryService {
                             continue;
                         }
                         queueNames.add(entry.getKey());
+                        checkedStates.put(entry.getKey(), new QueueConsumerRunner.ObservedQueueState(state));
                     }
                     if (queueNames.isEmpty()) {
                         log.trace("nothing to be done for this entry");
@@ -824,15 +827,7 @@ public class QueueRegistryService {
                                     if (notMyQueueNames.isEmpty()) {
                                         onQueueDone.accept(null, null);
                                     } else {
-                                        List<Future<?>> futures = new ArrayList<>(notMyQueueNames.size());
-                                        notMyQueueNames.forEach(queue -> {
-                                            log.debug("RedisQues Removing queue {} from the list", queue);
-                                            queueConsumerRunner.getMyQueues().remove(queue);
-                                            // This queue is not owned by this instance; removing it from the local dequeue statistics cache.
-                                            queueStatsService.dequeueStatisticRemoveFromLocal(queue);
-                                            futures.add(queueStatisticsCollector.resetQueueFailureStatistics(queue));
-                                        });
-                                        Future.all(futures).onComplete(event3 -> {
+                                        removeQueuesOwnedByOthers(notMyQueueNames, checkedStates).onComplete(event3 -> {
                                             if (event3.failed()) {
                                                 log.warn("failed to remove queue stats not owen by this consumer", event3.cause());
                                             }
@@ -846,6 +841,25 @@ public class QueueRegistryService {
                 }
             }
         });
+    }
+
+    /**
+     * Drops the local state of queues which another consumer owns, see
+     * {@link QueueConsumerRunner#removeMyQueuesStateIfUnchanged(String, QueueConsumerRunner.ObservedQueueState)}.
+     */
+    Future<Void> removeQueuesOwnedByOthers(List<String> queueNames, Map<String, QueueConsumerRunner.ObservedQueueState> checkedStates) {
+        List<Future<?>> futures = new ArrayList<>(queueNames.size());
+        for (String queue : queueNames) {
+            if (!queueConsumerRunner.removeMyQueuesStateIfUnchanged(queue, checkedStates.get(queue))) {
+                log.debug("RedisQues Keeping queue {}, its local state changed while checking the owner", queue);
+                continue;
+            }
+            log.debug("RedisQues Removing queue {} from the list", queue);
+            // This queue is not owned by this instance; removing it from the local dequeue statistics cache.
+            queueStatsService.dequeueStatisticRemoveFromLocal(queue);
+            futures.add(queueStatisticsCollector.resetQueueFailureStatistics(queue));
+        }
+        return Future.all(futures).mapEmpty();
     }
 
     /**
@@ -918,6 +932,7 @@ public class QueueRegistryService {
             return Future.succeededFuture();
         }
         log.trace("RedisQues unregister consumers queue: {}", queueName);
+        final QueueConsumerRunner.ObservedQueueState observedState = new QueueConsumerRunner.ObservedQueueState(expectedState);
         Promise<Void> promise = Promise.promise();
         promise.future().onComplete(result -> {
             if (!isStopping()) {
@@ -942,7 +957,7 @@ public class QueueRegistryService {
                     promise.fail(releaseResult.cause());
                     return;
                 }
-                if (!queueConsumerRunner.getMyQueues().remove(queueName, expectedState)) {
+                if (!queueConsumerRunner.removeMyQueuesStateIfUnchanged(queueName, observedState)) {
                     promise.fail("Queue state changed during unregister for " + queueName);
                     return;
                 }
@@ -1005,10 +1020,11 @@ public class QueueRegistryService {
             return Future.failedFuture("Shutdown deadline expired before releasing " + queueName);
         }
         pendingStopOwnershipReleases.add(queueName);
+        final QueueConsumerRunner.ObservedQueueState observedState = new QueueConsumerRunner.ObservedQueueState(expectedState);
         return redisService.releaseOwnership(consumerKey, keyspaceHelper.getVerticleUid()).compose(released -> {
             // A completed conditional release can update bookkeeping after timeout, but the terminal
             // shutdown future remains failed and this queue is never dispatched again.
-            removeStoppedQueueState(queueName, expectedState);
+            removeStoppedQueueState(queueName, observedState);
             if (Boolean.TRUE.equals(released)) {
                 metrics.perQueueMetricsRemove(queueName);
             }
@@ -1016,8 +1032,8 @@ public class QueueRegistryService {
         }).onComplete(ignored -> pendingStopOwnershipReleases.remove(queueName));
     }
 
-    private void removeStoppedQueueState(String queueName, QueueProcessingState expectedState) {
-        if (queueConsumerRunner.getMyQueues().remove(queueName, expectedState)) {
+    private void removeStoppedQueueState(String queueName, QueueConsumerRunner.ObservedQueueState observedState) {
+        if (queueConsumerRunner.removeMyQueuesStateIfUnchanged(queueName, observedState)) {
             queueStatsService.dequeueStatisticRemoveFromLocal(queueName);
         }
     }
@@ -1401,21 +1417,22 @@ public class QueueRegistryService {
                 eb.send(keyspaceHelper.getConsumersAddress(), queueName);
                 promise.complete();
             } else if (!aliveConsumers.contains(consumer)) {
-                log.info("RedisQues consumer {} of queue {} does not exist.", consumer, queueName);
-                redisService.releaseOwnership(key, consumer).onComplete(result -> {
-                    if (result.failed()) {
-                        log.warn("Failed to remove consumer '{}'", key, exceptionFactory.newException(result.cause()));
+                // The local cache is only filled by the periodic peer discovery, so it can lag behind Redis
+                // (e.g. right after startup). Only the heartbeat in Redis can tell that the owner is gone.
+                hasFreshHeartbeat(consumer).onComplete(heartbeat -> {
+                    if (heartbeat.failed()) {
+                        log.warn("Unable to verify heartbeat of consumer '{}' of queue '{}', keeping its ownership",
+                                consumer, queueName, exceptionFactory.newException(heartbeat.cause()));
+                        eb.send(consumer, queueName);
+                        promise.complete();
+                    } else if (heartbeat.result()) {
+                        log.debug("RedisQues consumer {} of queue {} is alive according to Redis", consumer, queueName);
+                        aliveConsumers.add(consumer);
+                        eb.send(consumer, queueName);
+                        promise.complete();
                     } else {
-                        if (Boolean.TRUE.equals(result.result())) {
-                            log.info("consumer key {} removed", key);
-                            // need find a new consumer for this queue, let's make a peer become consumer
-                            log.debug("RedisQues Sending new registration request for queue {}", queueName);
-                            eb.send(keyspaceHelper.getConsumersAddress(), queueName);
-                        } else {
-                            log.info("Can't delete consumer key {}, result {}, it may delete by another consumer, skip.", key, result.result());
-                        }
+                        evictDeadConsumer(queueName, key, consumer, promise);
                     }
-                    promise.complete();
                 });
             } else {
                 // Notify the registered consumer
@@ -1425,6 +1442,41 @@ public class QueueRegistryService {
             }
         });
         return promise.future();
+    }
+
+    private void evictDeadConsumer(String queueName, String key, String consumer, Promise<Void> promise) {
+        log.info("RedisQues consumer {} of queue {} does not exist.", consumer, queueName);
+        redisService.releaseOwnership(key, consumer).onComplete(result -> {
+            if (result.failed()) {
+                log.warn("Failed to remove consumer '{}'", key, exceptionFactory.newException(result.cause()));
+            } else {
+                if (Boolean.TRUE.equals(result.result())) {
+                    log.info("consumer key {} removed", key);
+                    // need find a new consumer for this queue, let's make a peer become consumer
+                    log.debug("RedisQues Sending new registration request for queue {}", queueName);
+                    vertx.eventBus().send(keyspaceHelper.getConsumersAddress(), queueName);
+                } else {
+                    log.info("Can't delete consumer key {}, result {}, it may delete by another consumer, skip.", key, result.result());
+                }
+            }
+            promise.complete();
+        });
+    }
+
+    /**
+     * A consumer is alive as long as its heartbeat in Redis is not older than the alive consumer live time.
+     * The heartbeat is written with the clock of its owner and compared with the local clock, the same assumption
+     * as in the {@code ZREMRANGEBYSCORE} cleanup of {@code updateConsumerIdAndRemoveExpired}.
+     */
+    private Future<Boolean> hasFreshHeartbeat(String consumer) {
+        return redisService.zscore(keyspaceHelper.getAliveConsumersKey(), consumer).map(score ->
+                score != null
+                        && Double.parseDouble(score.toString()) >= System.currentTimeMillis() - getAliveConsumerLiveTimeMs());
+    }
+
+    private long getAliveConsumerLiveTimeMs() {
+        // keep key alive 2 times of refresh period
+        return getConfiguration().getRefreshPeriod() * 1000L * 2;
     }
 
     private void registerNotExpiredQueueCheck() {

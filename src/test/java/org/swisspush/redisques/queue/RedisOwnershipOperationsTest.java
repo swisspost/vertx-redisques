@@ -165,6 +165,105 @@ public class RedisOwnershipOperationsTest {
         verify(connection, never()).batch(anyList());
     }
 
+    @Test
+    public void removeHeadIfUnchangedUsesSingleKeyAndPassesDigests() {
+        Response removed = mock(Response.class);
+        when(removed.toLong()).thenReturn(2L);
+        when(redisAPI.evalsha(anyList())).thenReturn(Future.succeededFuture(removed));
+
+        Future<Long> result = redisService.removeHeadIfUnchanged("queue:key", Arrays.asList("d1", "d2"), () -> true);
+
+        assertTrue(result.succeeded());
+        assertEquals(Long.valueOf(2L), result.result());
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<String>> captor = ArgumentCaptor.forClass((Class) List.class);
+        verify(redisAPI).evalsha(captor.capture());
+        List<String> args = captor.getValue();
+        assertEquals(Arrays.asList("1", "queue:key", "2", "d1", "d2"), args.subList(1, args.size()));
+        assertEquals(40, args.get(0).length());
+        verify(redisAPI, never()).eval(anyList());
+    }
+
+    @Test
+    public void removeHeadIfUnchangedFallsBackToEvalWithTheSameShaWhenTheScriptIsNotCached() {
+        Response removed = mock(Response.class);
+        when(removed.toLong()).thenReturn(1L);
+        when(redisAPI.evalsha(anyList())).thenReturn(Future.failedFuture("NOSCRIPT No matching script. Please use EVAL."));
+        when(redisAPI.eval(anyList())).thenReturn(Future.succeededFuture(removed));
+
+        Future<Long> result = redisService.removeHeadIfUnchanged("queue:key", Collections.singletonList("d1"), () -> true);
+
+        assertEquals(Long.valueOf(1L), result.result());
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<String>> shaCaptor = ArgumentCaptor.forClass((Class) List.class);
+        verify(redisAPI).evalsha(shaCaptor.capture());
+        List<String> args = capturedEvalArgs();
+        assertEquals(Arrays.asList("1", "queue:key", "1", "d1"), args.subList(1, args.size()));
+        assertTrue(args.get(0).contains("redis.sha1hex(items[i]) ~= ARGV[i + 1]"));
+        assertTrue(args.get(0).contains("redis.call('LTRIM', KEYS[1], count, -1)"));
+        assertEquals("EVALSHA must address the script that EVAL sends", RedisService.sha1Hex(args.get(0).getBytes(java.nio.charset.StandardCharsets.UTF_8)), shaCaptor.getValue().get(0));
+    }
+
+    @Test
+    public void removeHeadIfUnchangedDoesNotFallBackOnOtherFailures() {
+        when(redisAPI.evalsha(anyList())).thenReturn(Future.failedFuture("ERR something else"));
+
+        Future<Long> result = redisService.removeHeadIfUnchanged("queue:key", Collections.singletonList("d1"), () -> true);
+
+        assertTrue(result.failed());
+        verify(redisAPI, never()).eval(anyList());
+    }
+
+    @Test
+    public void removeHeadIfUnchangedDoesNotFallBackToEvalWhenTheGuardTurnsFalse() {
+        when(redisAPI.evalsha(anyList())).thenReturn(Future.failedFuture("NOSCRIPT No matching script"));
+        AtomicBoolean maySubmit = new AtomicBoolean(true);
+        AtomicBoolean firstCall = new AtomicBoolean(true);
+
+        Future<Long> result = redisService.removeHeadIfUnchanged("queue:key", Collections.singletonList("d1"),
+                () -> firstCall.getAndSet(false) && maySubmit.get());
+
+        assertTrue(result.failed());
+        assertTrue(result.cause().getMessage().contains("Head removal submission denied"));
+        verify(redisAPI, never()).eval(anyList());
+    }
+
+    @Test
+    public void removeHeadIfUnchangedWithoutItemsDoesNotCallRedis() {
+        Future<Long> result = redisService.removeHeadIfUnchanged("queue:key", Collections.emptyList(), () -> true);
+
+        assertEquals(Long.valueOf(0L), result.result());
+        verify(redisAPI, never()).evalsha(anyList());
+        verify(redisAPI, never()).eval(anyList());
+    }
+
+    @Test
+    public void guardedHeadRemovalDoesNotSubmitWhenGuardTurnsFalseWhileRedisIsResolving() {
+        Promise<RedisAPI> redisPromise = Promise.promise();
+        when(redisProvider.redis()).thenReturn(redisPromise.future());
+        AtomicBoolean maySubmit = new AtomicBoolean(true);
+
+        Future<Long> result = redisService.removeHeadIfUnchanged("queue:key", Collections.singletonList("d1"), maySubmit::get);
+        maySubmit.set(false);
+        redisPromise.complete(redisAPI);
+
+        assertTrue(result.failed());
+        assertTrue(result.cause().getMessage().contains("Head removal submission denied"));
+        verify(redisAPI, never()).evalsha(anyList());
+        verify(redisAPI, never()).eval(anyList());
+    }
+
+    @Test
+    public void itemDigestIsTakenFromRawBytesSoItemsWhichAreNotUtf8StillMatch() {
+        byte[] notUtf8 = new byte[]{(byte) 0xC3, (byte) 0x28, 'a'};
+        Response item = mock(Response.class);
+        when(item.toBytes()).thenReturn(notUtf8);
+        when(item.toString()).thenReturn(new String(notUtf8, java.nio.charset.StandardCharsets.UTF_8));
+
+        assertEquals(RedisService.sha1Hex(notUtf8), RedisService.itemDigest(item));
+        assertEquals("a9993e364706816aba3e25717850c26c9cd0d89d", RedisService.sha1Hex("abc".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
     private List<String> capturedEvalArgs() {
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<String>> captor = ArgumentCaptor.forClass((Class) List.class);
