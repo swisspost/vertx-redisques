@@ -641,6 +641,7 @@ public class QueueRegistryService {
                     QueueProcessingState expectedState = expectedStates.get(queueName);
                     if (expectedState != null && queueConsumerRunner.getMyQueues().remove(queueName, expectedState)) {
                         queueStatsService.dequeueStatisticRemoveFromLocal(queueName);
+                        queueConsumerRunner.refreshPendingClaimsGauge();
                     }
                 }
             }
