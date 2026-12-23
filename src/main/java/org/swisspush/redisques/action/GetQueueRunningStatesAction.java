@@ -23,6 +23,20 @@ import static org.swisspush.redisques.util.RedisquesAPI.ERROR;
 import static org.swisspush.redisques.util.RedisquesAPI.PAYLOAD;
 import static org.swisspush.redisques.util.RedisquesAPI.STATUS;
 
+/**
+ * Collects queue processing states from RedisQues instances over the event bus.
+ * <p>
+ * In {@code payload}, set {@code lastUpdateWithInMs} to restrict results to
+ * recent registration refreshes, or zero for all states. Collection ends
+ * after {@code expectedReplies} responses or when {@code timeoutMs} expires.
+ * With no expected count it waits for the timeout, which defaults to 2000 ms.
+ * <p>
+ * The successful reply contains a {@code payload} array of queue-state maps,
+ * one per responding instance. It can be partial and has no {@code status} field.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetQueueRunningStates(long, int, long)
+ * @see GetQueuesSizeStatisticsAction
+ */
 public class GetQueueRunningStatesAction implements QueueAction {
     private final Logger log;
     // default time wait all nodes responses

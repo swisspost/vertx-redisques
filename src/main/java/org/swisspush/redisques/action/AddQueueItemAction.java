@@ -14,6 +14,16 @@ import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Appends the payload in {@code payload.buffer} directly to the Redis list
+ * named by {@code payload.queuename}.
+ * <p>
+ * This maintenance operation checks the intake limit and requests trimming
+ * when configured. It leaves the queue's activity timestamp unchanged and
+ * does not notify a consumer. Use {@link EnqueueAction} to schedule new work.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildAddQueueItemOperation(String, String)
+ */
 public class AddQueueItemAction extends AbstractQueueAction {
 
     public AddQueueItemAction(

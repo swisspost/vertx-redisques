@@ -9,6 +9,17 @@ import org.swisspush.redisques.util.RedisquesAPI;
 
 import static org.swisspush.redisques.util.RedisquesAPI.PAYLOAD;
 
+/**
+ * Removes the rule named by {@code payload.configName} locally and publishes
+ * the removal to other instances.
+ * <p>
+ * The name identifies a configuration. Its removal leaves queued items
+ * intact and allows other matching rules to supply their settings. An
+ * empty or missing name returns {@code status} set to {@code error}.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildDeletePerQueueConfiguration(String)
+ * @see GetPerQueueConfigurationsAction
+ */
 public class DeletePerQueueConfigurationsAction implements QueueAction {
     private final Logger log;
     private final QueueConfigurationProvider redisquesConfigurationProvider;

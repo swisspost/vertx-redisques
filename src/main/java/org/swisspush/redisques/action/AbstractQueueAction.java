@@ -24,6 +24,16 @@ import java.util.Objects;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Provides shared Redis operations for actions that manage queues and locks.
+ * <p>
+ * Subclasses use the configured key prefix to locate lists and lock records.
+ * The base class also supplies the activity cutoff for queue listings, checks
+ * the approximate intake limit and coordinates trimming with the queue owner.
+ *
+ * @see EnqueueAction
+ * @see GetQueuesAction
+ */
 public abstract class AbstractQueueAction implements QueueAction {
 
     private static final int MAX_AGE_MILLISECONDS = 120000; // 120 seconds
@@ -141,13 +151,13 @@ public abstract class AbstractQueueAction implements QueueAction {
     }
 
     /**
-     * Try to trim a Queue by it states:
-     * 1. Have a Consumer registered, will ask the consumer to process the trim request
-     * 2. No Consumer registered, will trim it now.
-     * 3. Failed to get Consumer, will do nothing, let the queue consumer itself to trim while process the queue
+     * Requests a trim when the queue has a positive entry limit.
+     * The registered consumer handles the trim. If no consumer owns the queue,
+     * this action trims the list directly, keeping the newest entries.
      *
-     * @param queueName
-     * @return always succeeded future.
+     * @param queueName queue whose entry limit should be applied
+     * @return a future that completes after the request is sent, attempted locally
+     *         or skipped, even if the lookup or the local trim fails
      */
     protected Future<Void> processTrimRequestByState(String queueName) {
         final Promise<Void> promise = Promise.promise();
@@ -193,9 +203,11 @@ public abstract class AbstractQueueAction implements QueueAction {
     }
 
     /**
-     * Check does queue has oversized
-     * @param queueName
-     * @return returns an always-succeeded future; on size lookup failures this deliberately fails open (FALSE)
+     * Checks whether the approximate queue size has reached the configured intake limit.
+     *
+     * @param queueName queue that would receive the new item
+     * @return a future containing {@code true} when the limit has been reached,
+     *         or {@code false} if the limit is disabled or the size lookup fails
      */
     protected Future<Boolean> isQueuePatrolLimited(String queueName) {
         Promise<Boolean> promise = Promise.promise();

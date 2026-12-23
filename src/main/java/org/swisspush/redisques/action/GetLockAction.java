@@ -16,6 +16,17 @@ import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 import static org.swisspush.redisques.util.RedisquesAPI.PAYLOAD;
 import static org.swisspush.redisques.util.RedisquesAPI.QUEUENAME;
 
+/**
+ * Reads the lock for {@code payload.queuename}.
+ * <p>
+ * The reply's {@code value} is a JSON string containing {@code requestedBy}
+ * and a {@code timestamp} in milliseconds since the Unix epoch. Parse the
+ * string with {@link JsonObject#JsonObject(String)}. When the lock is absent,
+ * the reply's {@code status} is {@code No such lock}.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetLockOperation(String)
+ * @see PutLockAction
+ */
 public class GetLockAction extends AbstractQueueAction {
 
     public GetLockAction(

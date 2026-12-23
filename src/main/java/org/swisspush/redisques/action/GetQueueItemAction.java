@@ -14,6 +14,16 @@ import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Reads one item from {@code payload.queuename} without removing it.
+ * <p>
+ * Set {@code payload.index} to zero for the head of the queue. The reply
+ * contains the stored payload in {@code value}. A missing queue or index
+ * returns {@code status} set to {@code error}.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetQueueItemOperation(String, int)
+ * @see GetQueueItemsAction
+ */
 public class GetQueueItemAction extends AbstractQueueAction {
 
 

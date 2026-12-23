@@ -12,6 +12,16 @@ import java.util.Map;
 
 import static org.swisspush.redisques.util.RedisquesAPI.PAYLOAD;
 
+/**
+ * Looks up queue rules by {@code payload.configName}. Use {@code *} or
+ * omit the name from the payload to retrieve all rules.
+ * <p>
+ * The reply is the map of configuration names to settings, without a
+ * {@code status} wrapper. An unknown name returns an empty JSON object.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetPerQueueConfiguration(String)
+ * @see SetPerQueueConfigurationAction
+ */
 public class GetPerQueueConfigurationsAction implements QueueAction {
     private final Logger log;
     private final QueueConfigurationProvider redisquesConfigurationProvider;

@@ -17,7 +17,18 @@ import java.util.regex.Pattern;
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
 /**
- * Retrieve the size of the queues matching the given filter pattern
+ * Returns a top-level {@code queues} array of {@code name} and {@code size}
+ * pairs for active queues matching the optional {@code payload.filter} regex.
+ * <p>
+ * Recent owner reports supply sizes when available. The handler reads missing
+ * lengths from Redis. To read every matching length from Redis, set
+ * {@code forceReload} to {@code true} at the top level of the request.
+ * The two-argument builder places this flag inside {@code payload}, where
+ * this action does not read it.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetQueuesItemsCountOperation(String, boolean)
+ * @see GetQueueItemsCountAction
+ * @see GetQueuesSizeStatisticsAction
  */
 public class GetQueuesItemsCountAction extends AbstractQueueAction {
 

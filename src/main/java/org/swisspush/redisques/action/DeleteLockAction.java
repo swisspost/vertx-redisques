@@ -19,6 +19,16 @@ import java.util.Collections;
 import static org.swisspush.redisques.util.RedisquesAPI.PAYLOAD;
 import static org.swisspush.redisques.util.RedisquesAPI.QUEUENAME;
 
+/**
+ * Releases the lock on {@code payload.queuename} and leaves queued items intact.
+ * <p>
+ * If the queue list existed when checked, the action notifies a consumer
+ * after the lock removal attempt. A successful reply confirms the Redis
+ * operation. Delivery of pending items can finish later.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildDeleteLockOperation(String)
+ * @see GetLockAction
+ */
 public class DeleteLockAction extends AbstractQueueAction {
 
     private final QueueRegistryService queueRegistryService;

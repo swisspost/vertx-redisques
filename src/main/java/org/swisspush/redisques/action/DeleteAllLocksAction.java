@@ -16,6 +16,15 @@ import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import static org.swisspush.redisques.util.RedisquesAPI.MESSAGE;
 
+/**
+ * Releases all queue locks found under the configured Redis prefix.
+ * <p>
+ * This operation can resume delivery for unrelated queues. The reply's
+ * {@code value} counts the locks removed. To release a specific set of
+ * queues, use {@link BulkDeleteLocksAction}.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildDeleteAllLocksOperation()
+ */
 public class DeleteAllLocksAction extends AbstractQueueAction {
 
     public DeleteAllLocksAction(

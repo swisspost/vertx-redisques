@@ -6,6 +6,13 @@ import org.slf4j.Logger;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Replies with {@code status} set to {@code error} when the dispatcher has no
+ * action for a requested operation. The reply's {@code message} identifies
+ * the unsupported operation when the request body is available.
+ *
+ * @see org.swisspush.redisques.queue.QueueActionsService
+ */
 public class UnsupportedAction implements QueueAction {
 
     protected final Logger log;

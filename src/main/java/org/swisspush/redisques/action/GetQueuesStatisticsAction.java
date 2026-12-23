@@ -16,7 +16,14 @@ import java.util.regex.Pattern;
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
 /**
- * Retrieve the queue statistics info of the requested queues
+ * Returns per-queue statistics for active queues matching the optional
+ * {@code payload.filter} regular expression.
+ * <p>
+ * The top-level {@code queues} array includes each queue's name, size,
+ * failure count, backpressure time, slowdown time and speed. Use
+ * {@link GetQueuesSpeedAction} for a single combined speed value.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetQueuesStatisticsOperation(String)
  */
 public class GetQueuesStatisticsAction extends AbstractQueueAction {
 

@@ -16,6 +16,17 @@ import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Pauses consumption of {@code payload.queuename} while producers can continue
+ * to append items.
+ * <p>
+ * {@code payload.requestedBy} is required and identifies the requester. Setting the
+ * lock again replaces the recorded requester and timestamp. The reply
+ * confirms the write. Work already in flight can still finish.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildPutLockOperation(String, String)
+ * @see DeleteLockAction
+ */
 public class PutLockAction extends AbstractQueueAction {
 
     public PutLockAction(

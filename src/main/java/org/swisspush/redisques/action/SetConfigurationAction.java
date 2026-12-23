@@ -8,6 +8,18 @@ import org.swisspush.redisques.util.Result;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Applies runtime settings supplied in {@code payload} through the configured
+ * RedisQues configuration provider.
+ * <p>
+ * The default provider accepts {@code processorTimeout} and
+ * {@code processorDelayMax} in milliseconds and publishes accepted changes.
+ * A rejected update returns {@code status} set to {@code error} and an
+ * explanation in {@code message}.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildSetConfigurationOperation(JsonObject)
+ * @see GetConfigurationAction
+ */
 public class SetConfigurationAction implements QueueAction {
 
     protected final Logger log;

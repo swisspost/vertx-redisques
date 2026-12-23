@@ -15,6 +15,17 @@ import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Replaces the item at {@code payload.index} in {@code payload.queuename}
+ * with the payload in {@code payload.buffer}. Index zero selects the head.
+ * <p>
+ * The event bus action does not check for a lock. Pause consumption before
+ * editing a live queue to avoid replacing a different item if the head moves.
+ * An out-of-range index returns {@code status} set to {@code error}.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildReplaceQueueItemOperation(String, int, String)
+ * @see PutLockAction
+ */
 public class ReplaceQueueItemAction extends AbstractQueueAction {
 
     public ReplaceQueueItemAction(

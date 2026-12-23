@@ -18,6 +18,15 @@ import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Releases the locks named in {@code payload.locks}, an array of queue names.
+ * <p>
+ * The reply's {@code value} counts locks actually removed. Pending items
+ * remain in their queues. Use {@link DeleteLockAction} for a single queue
+ * when the consumer should also receive a notification.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildBulkDeleteLocksOperation(JsonArray)
+ */
 public class BulkDeleteLocksAction extends AbstractQueueAction {
 
     public BulkDeleteLocksAction(Vertx vertx, RedisService redisService, KeyspaceHelper keyspaceHelper, QueueConfigurationProvider queueConfigurationProvider,

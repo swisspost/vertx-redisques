@@ -15,6 +15,17 @@ import java.util.regex.Pattern;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Lists active queue names under {@code value.queues}.
+ * <p>
+ * The registry includes queues with activity in the last 120 seconds.
+ * Use {@code payload.filter} to match part of the name with a Java regular
+ * expression. A recently drained queue can still appear in the result.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetQueuesOperation(String)
+ * @see GetQueuesCountAction
+ * @see GetQueueItemsCountAction
+ */
 public class GetQueuesAction extends AbstractQueueAction {
 
     public GetQueuesAction(
