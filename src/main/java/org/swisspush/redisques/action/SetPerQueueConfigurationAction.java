@@ -10,6 +10,18 @@ import org.swisspush.redisques.util.RedisquesAPI;
 import static org.swisspush.redisques.util.RedisquesAPI.MESSAGE;
 import static org.swisspush.redisques.util.RedisquesAPI.PAYLOAD;
 
+/**
+ * Creates or refreshes a named queue rule from {@code payload}.
+ * <p>
+ * Supply a regular expression in {@code pattern} or {@code filter}. A nonempty
+ * {@code pattern} takes precedence and also supplies the default name if
+ * {@code configName} is absent. Updating an existing name preserves its compiled
+ * pattern. To change the pattern, delete the rule and create it again.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildSetPerQueueConfiguration(String, String, JsonObject)
+ * @see GetPerQueueConfigurationsAction
+ * @see DeletePerQueueConfigurationsAction
+ */
 public class SetPerQueueConfigurationAction implements QueueAction {
     private final Logger log;
     private final QueueConfigurationProvider redisquesConfigurationProvider;

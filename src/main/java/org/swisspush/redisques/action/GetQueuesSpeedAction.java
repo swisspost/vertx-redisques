@@ -16,7 +16,15 @@ import java.util.regex.Pattern;
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
 /**
- * Retrieve the summarized queue speed of the requested queues
+ * Sums successful processing counts for active queues matching the optional
+ * {@code payload.filter} regular expression.
+ * <p>
+ * The top-level {@code speed} is a local count for the previous
+ * {@code queueSpeedIntervalSec} interval. Divide by the interval in seconds
+ * to calculate an average rate per second.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetQueuesSpeedOperation(String)
+ * @see GetQueuesStatisticsAction
  */
 public class GetQueuesSpeedAction extends AbstractQueueAction {
 

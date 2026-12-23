@@ -17,7 +17,14 @@ import static org.swisspush.redisques.util.RedisquesAPI.PAYLOAD;
 import static org.swisspush.redisques.util.RedisquesAPI.STATUS;
 
 /**
- * Retrieve the queue statistics info of the requested queues
+ * Returns approximate queue lengths from the responding queue owners.
+ * <p>
+ * The reply's {@code payload} maps queue names to sizes. Queues without an
+ * owner report can be absent. Use {@link GetQueueItemsCountAction} for a
+ * direct Redis length lookup or {@link GetQueuesItemsCountAction} to fill
+ * gaps in owner reports for active queues.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetQueuesSizeStatisticsOperation()
  */
 public class GetQueuesSizeStatisticsAction extends AbstractQueueAction {
 

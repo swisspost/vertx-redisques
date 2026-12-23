@@ -15,6 +15,17 @@ import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Reads a range of stored payloads starting at the head of {@code payload.queuename}.
+ * <p>
+ * Supply {@code payload.limit} as a positive decimal string. The default is
+ * 50 items. The reply contains the payloads in {@code value} and two counts
+ * in {@code info}, first the number returned and then the total list length.
+ * The length and range are read separately, so the queue can change between reads.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetQueueItemsOperation(String, String)
+ * @see GetQueueItemsCountAction
+ */
 public class GetQueueItemsAction extends AbstractQueueAction {
 
     private static final int DEFAULT_MAX_QUEUEITEM_COUNT = 49;

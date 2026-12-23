@@ -15,6 +15,16 @@ import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Locks every queue named in the nonempty {@code payload.locks} array.
+ * <p>
+ * All names must be strings. {@code payload.requestedBy} is required. Each
+ * lock records the same {@code payload.requestedBy}
+ * and timestamp, replacing any previous lock information for that queue.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildBulkPutLocksOperation(JsonArray, String)
+ * @see BulkDeleteLocksAction
+ */
 public class BulkPutLocksAction extends AbstractQueueAction {
 
     public BulkPutLocksAction(

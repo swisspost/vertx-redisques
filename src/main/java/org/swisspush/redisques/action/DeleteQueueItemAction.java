@@ -15,6 +15,18 @@ import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Removes the item at {@code payload.index} from {@code payload.queuename}.
+ * Index zero selects the head.
+ * <p>
+ * The action marks the item with the literal string {@code TO_DELETE} and
+ * then removes every occurrence of that marker. Avoid enqueuing this exact
+ * value as a payload. Pause consumption before editing because the two Redis
+ * commands run separately and this action does not check for a lock.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildDeleteQueueItemOperation(String, int)
+ * @see PutLockAction
+ */
 public class DeleteQueueItemAction extends AbstractQueueAction {
 
     public DeleteQueueItemAction(

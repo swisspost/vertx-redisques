@@ -18,6 +18,18 @@ import java.util.Arrays;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Locks {@code payload.queuename} before passing the top-level {@code message}
+ * to {@link EnqueueAction}. {@code payload.requestedBy} is required and
+ * identifies who requested the lock; without it the reply is an error and
+ * nothing is enqueued.
+ * <p>
+ * Locking and appending are separate writes. If enqueueing fails after the
+ * lock was stored, inspect the queue and its lock before retrying. Use
+ * {@link DeleteLockAction} to allow processing to resume.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildLockedEnqueueOperation(String, String, String)
+ */
 public class LockedEnqueueAction extends EnqueueAction {
 
     public LockedEnqueueAction(Vertx vertx, QueueRegistryService queueRegistryService, RedisService redisService,

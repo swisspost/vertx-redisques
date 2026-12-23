@@ -15,6 +15,15 @@ import java.util.regex.Pattern;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Lists the locked queue names in {@code value.locks}.
+ * <p>
+ * Supply {@code payload.filter} to select names using a Java regular expression.
+ * An invalid expression produces an error reply with {@code errorType} set to
+ * {@code bad input}. Use {@link GetLockAction} to read the requester and timestamp.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetAllLocksOperation(String)
+ */
 public class GetAllLocksAction extends AbstractQueueAction {
 
     public GetAllLocksAction(

@@ -14,6 +14,15 @@ import org.swisspush.redisques.util.RedisquesConfigurationProvider;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Deletes the queue lists named in {@code payload.queues}, an array of strings.
+ * <p>
+ * The reply's {@code value} counts deleted list keys. Existing locks remain
+ * in place. To clear one queue and release its lock in the same request,
+ * use {@link DeleteAllQueueItemsAction} with {@code unlock} enabled.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildBulkDeleteQueuesOperation(JsonArray)
+ */
 public class BulkDeleteQueuesAction extends AbstractQueueAction {
 
     public BulkDeleteQueuesAction(

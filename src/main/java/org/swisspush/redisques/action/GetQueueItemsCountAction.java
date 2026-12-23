@@ -17,7 +17,13 @@ import static org.swisspush.redisques.util.RedisquesAPI.PAYLOAD;
 import static org.swisspush.redisques.util.RedisquesAPI.QUEUENAME;
 
 /**
- * Retrieve the number of items of the requested queue
+ * Reads the length of one Redis list with {@code LLEN}.
+ * <p>
+ * Supply {@code payload.queuename}. The reply's numeric {@code value} is
+ * zero if the list is absent. Use {@link GetQueuesItemsCountAction} to
+ * retrieve sizes for multiple active queues.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetQueueItemsCountOperation(String)
  */
 public class GetQueueItemsCountAction extends AbstractQueueAction {
 

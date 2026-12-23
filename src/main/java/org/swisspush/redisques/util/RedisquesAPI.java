@@ -424,11 +424,13 @@ public class RedisquesAPI {
     }
 
     /**
-     * get queue running status from all instances cross cluster
-     * @param lastUpdateWithInMs only include queue states updated within this time window, in milliseconds, 0 mean all
-     * @param expectedReplies the number of replies expected from cluster instances, 0 means unknow
-     * @param timeoutMs maximum time to wait for replies, in milliseconds, 0 means use default see {@link org.swisspush.redisques.action.GetQueueRunningStatesAction.DEFAULT_WAIT_TIMEOUT}
-     * @return action payload
+     * Builds a request for queue processing states from RedisQues instances.
+     *
+     * @param lastUpdateWithInMs maximum age of the last registration refresh in milliseconds, or zero for all states
+     * @param expectedReplies number of responses that ends collection early, or zero to wait for the timeout
+     * @param timeoutMs collection deadline in milliseconds. Nonpositive values use the default of 2000 ms.
+     * @return the event bus request for {@code getQueueRunningStates}
+     * @see org.swisspush.redisques.action.GetQueueRunningStatesAction
      */
     public static JsonObject buildGetQueueRunningStates(final long lastUpdateWithInMs, final int expectedReplies, final long timeoutMs) {
         JsonObject jsonObject = new JsonObject().put(RedisquesAPI.GET_QUEUE_RUNNING_STATES_LAST_UPDATE_WITHIN_MS, lastUpdateWithInMs);

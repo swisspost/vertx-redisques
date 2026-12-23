@@ -16,6 +16,19 @@ import org.swisspush.redisques.util.*;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Appends the top-level {@code message} payload to {@code payload.queuename}
+ * and notifies a consumer.
+ * <p>
+ * The action checks memory usage and the queue's intake limit before writing.
+ * A successful reply contains {@code status} set to {@code ok} and {@code message}
+ * set to {@code enqueued}. The processor may still be working. A notification
+ * failure can produce an error after the item was stored, so a retry can
+ * duplicate the item.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildEnqueueOperation(String, String)
+ * @see LockedEnqueueAction
+ */
 public class EnqueueAction extends AbstractQueueAction {
 
     private final MemoryUsageProvider memoryUsageProvider;

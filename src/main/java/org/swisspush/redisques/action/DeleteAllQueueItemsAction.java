@@ -18,6 +18,17 @@ import java.util.Collections;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Deletes the Redis list for {@code payload.queuename} and resets its failure
+ * statistics. The queue stays locked if it was locked, unless the caller sets
+ * {@code payload.unlock} to {@code true}.
+ * <p>
+ * The reply's {@code value} counts deleted list keys. It is one if the list
+ * existed and zero otherwise, regardless of how many items the list contained.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildDeleteAllQueueItemsOperation(String, boolean)
+ * @see BulkDeleteQueuesAction
+ */
 public class DeleteAllQueueItemsAction extends AbstractQueueAction {
 
     public DeleteAllQueueItemsAction(

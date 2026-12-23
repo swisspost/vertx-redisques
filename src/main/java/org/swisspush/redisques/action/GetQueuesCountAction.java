@@ -15,6 +15,16 @@ import java.util.regex.Pattern;
 
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 
+/**
+ * Counts active queue names and returns the count in {@code value}.
+ * <p>
+ * Without a filter the action counts recent registry entries in Redis.
+ * With {@code payload.filter} it counts the names matching the same regular
+ * expression as {@link GetQueuesAction}. For the number of items in one
+ * queue, use {@link GetQueueItemsCountAction}.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildGetQueuesCountOperation(String)
+ */
 public class GetQueuesCountAction extends GetQueuesAction {
 
     public GetQueuesCountAction(

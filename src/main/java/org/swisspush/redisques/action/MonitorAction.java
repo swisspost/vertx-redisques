@@ -13,6 +13,17 @@ import java.util.Base64;
 import static org.swisspush.redisques.util.RedisquesAPI.*;
 import static org.swisspush.redisques.util.RedisquesAPI.LIMIT;
 
+/**
+ * Requests the local RedisQues HTTP monitor and returns its JSON response
+ * in {@code value}. The monitor lists the largest queues first.
+ * <p>
+ * Set {@code payload.emptyQueues} to include empty queues and
+ * {@code payload.limit} to cap the result. If the HTTP handler is disabled,
+ * the action replies with an error. Use {@link GetQueuesStatisticsAction}
+ * to query queue statistics directly over the event bus.
+ *
+ * @see org.swisspush.redisques.util.RedisquesAPI#buildMonitorOperation(boolean, Integer)
+ */
 public class MonitorAction implements QueueAction {
 
     private final HttpClient client;
